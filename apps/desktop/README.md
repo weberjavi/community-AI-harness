@@ -4,8 +4,10 @@ Phase 1 desktop skeleton:
 
 - Tauri 2 shell in `src-tauri/`
 - local Axum UI server from `crates/ui_server`
-- SQLite settings store from `crates/local_store`
-- server-rendered chat/settings pages
+- SQLite settings and imported-pack store from `crates/local_store`
+- server-rendered chat/settings/pack pages
+- Guardrail Pack YAML validation and inactive-by-default community import
+- deterministic Active Policy Stack summary with non-disableable Safety Floor
 - per-run local session token for mutating endpoints
 - local-only static UI runtime at `ui/static/datastar.js`
 
