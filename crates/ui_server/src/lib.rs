@@ -10,17 +10,26 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use harness_domain::{AgeBand, AppSettings, CloudProviderConfig, HistoryMode, RawUserInput};
-use harness_guardrails::{evaluate_input, InputDecision, LocalDetectors};
-use harness_local_store::{InstalledGuardrailPack, SettingsStore};
-use harness_model_runtime::ApiKeyStore;
+use harness_domain::{
+    AgeBand, AppSettings, CloudProviderConfig, Finding, HistoryMode, PromptMessage, ProviderKind,
+    RawUserInput,
+};
+use harness_guardrails::{
+    build_prompt_envelope_with_history, evaluate_input, review_output, InputDecision,
+    LocalDetectors, OutputDecision,
+};
+use harness_local_store::{InstalledGuardrailPack, NewLocalEvidenceEvent, SettingsStore};
+use harness_model_runtime::{
+    ApiKeyStore, ModelProvider, ModelRuntimeError, OllamaProvider, OpenAiCompatibleProvider,
+};
 use harness_packs::{
     compose_policy_stack, import_pack_yaml, load_official_packs, ActivePolicyStack, GuardrailPack,
-    PackSource, PackTrustLevel,
+    InterventionAction, PackSource, PackTrustLevel,
 };
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -72,6 +81,37 @@ struct ServerState {
     store: SettingsStore,
     security: RequestSecurity,
     api_key_store: Arc<dyn ApiKeyStore>,
+    model_provider_factory: Arc<dyn ModelProviderFactory>,
+}
+
+trait ModelProviderFactory: Send + Sync {
+    fn create(
+        &self,
+        config: &CloudProviderConfig,
+        key_store: Arc<dyn ApiKeyStore>,
+    ) -> Result<Box<dyn ModelProvider>, ModelRuntimeError>;
+}
+
+#[derive(Clone, Debug, Default)]
+struct DefaultModelProviderFactory;
+
+impl ModelProviderFactory for DefaultModelProviderFactory {
+    fn create(
+        &self,
+        config: &CloudProviderConfig,
+        key_store: Arc<dyn ApiKeyStore>,
+    ) -> Result<Box<dyn ModelProvider>, ModelRuntimeError> {
+        match config.kind {
+            ProviderKind::OpenAiCompatible => Ok(Box::new(OpenAiCompatibleProvider::from_config(
+                config, key_store,
+            )?)),
+            ProviderKind::Ollama => Ok(Box::new(OllamaProvider::from_config(config)?)),
+            _ => Err(ModelRuntimeError::InvalidProviderConfig(format!(
+                "provider kind {:?} is not supported by the UI server",
+                config.kind
+            ))),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -138,6 +178,19 @@ impl RequestSecurity {
 }
 
 pub async fn spawn(config: UiServerConfig) -> Result<UiServerHandle> {
+    spawn_with_dependencies(
+        config,
+        default_api_key_store()?,
+        Arc::new(DefaultModelProviderFactory),
+    )
+    .await
+}
+
+async fn spawn_with_dependencies(
+    config: UiServerConfig,
+    api_key_store: Arc<dyn ApiKeyStore>,
+    model_provider_factory: Arc<dyn ModelProviderFactory>,
+) -> Result<UiServerHandle> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .context("failed to bind local UI server to 127.0.0.1")?;
@@ -148,7 +201,6 @@ pub async fn spawn(config: UiServerConfig) -> Result<UiServerHandle> {
     ensure_loopback(local_addr)?;
 
     let store = SettingsStore::open(config.settings_db_path)?;
-    let api_key_store = default_api_key_store()?;
     let session_token = generate_session_token();
     let base_url = format!("http://127.0.0.1:{}", local_addr.port());
     let state = Arc::new(ServerState {
@@ -159,6 +211,7 @@ pub async fn spawn(config: UiServerConfig) -> Result<UiServerHandle> {
             session_token: session_token.clone(),
         },
         api_key_store,
+        model_provider_factory,
     });
 
     let app = router(state);
@@ -203,6 +256,7 @@ fn router(state: Arc<ServerState>) -> Router {
             get(read_cloud_provider).post(save_cloud_provider),
         )
         .route("/api/scan", get(method_not_allowed).post(scan_user_input))
+        .route("/api/chat", get(method_not_allowed).post(chat_user_input))
         .route("/api/packs", get(read_packs))
         .route(
             "/api/packs/import",
@@ -222,7 +276,12 @@ async fn chat_page(
 ) -> Result<Html<String>, UiError> {
     state.security.require_read(&headers)?;
     let settings = state.store.load_settings()?;
-    Ok(Html(render_chat_page(&settings, &state.security)))
+    let provider = build_cloud_provider_response(&state)?;
+    Ok(Html(render_chat_page(
+        &settings,
+        &provider,
+        &state.security,
+    )))
 }
 
 async fn settings_page(
@@ -327,7 +386,7 @@ async fn save_cloud_provider(
     }
 
     let mut settings = state.store.load_settings()?;
-    settings.profile.cloud_mode_allowed = config.enabled;
+    settings.profile.cloud_mode_allowed = config.enabled && is_cloud_provider_kind(&config.kind);
     settings.profile.selected_provider_id = if config.enabled {
         Some(config.provider_id.clone())
     } else {
@@ -349,6 +408,15 @@ async fn scan_user_input(
     let findings = LocalDetectors.scan_input(&input);
 
     Ok(Json(evaluate_input(input, findings, &policy)))
+}
+
+async fn chat_user_input(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(request): Json<ChatRequest>,
+) -> Result<Json<ChatResponse>, UiError> {
+    state.security.require_mutation(&headers)?;
+    Ok(Json(run_mediated_chat(&state, request).await?))
 }
 
 async fn read_packs(
@@ -429,6 +497,72 @@ struct CloudProviderResponse {
 #[derive(Debug, Deserialize)]
 struct ScanRequest {
     message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatRequest {
+    message: String,
+    #[serde(default)]
+    history: Vec<ChatHistoryMessage>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatHistoryMessage {
+    role: ChatHistoryRole,
+    content: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ChatHistoryRole {
+    User,
+    Assistant,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatResponse {
+    cloud_mode: bool,
+    cloud_disclosure: String,
+    provider_called: bool,
+    provider: Option<ChatProviderSummary>,
+    policy_hash: String,
+    active_packs: Vec<ActivePackResponse>,
+    input: ChatDecisionSummary,
+    output: Option<ChatDecisionSummary>,
+    answer: Option<String>,
+    context_user_message: Option<String>,
+    evidence_event_id: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatProviderSummary {
+    provider_id: String,
+    display_name: String,
+    kind: ProviderKind,
+    model: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ActivePackResponse {
+    id: String,
+    version: String,
+    name: String,
+    trust_level: PackTrustLevel,
+    safety_floor: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatDecisionSummary {
+    action: InterventionAction,
+    finding_categories: Vec<String>,
+    matched_rules: Vec<harness_guardrails::MatchedRule>,
+    message: Option<String>,
+    redacted_categories: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -562,6 +696,280 @@ fn build_cloud_provider_response(state: &ServerState) -> Result<CloudProviderRes
     })
 }
 
+async fn run_mediated_chat(
+    state: &Arc<ServerState>,
+    request: ChatRequest,
+) -> Result<ChatResponse, UiError> {
+    let settings = state.store.load_settings()?;
+    let policy = build_active_policy_stack(&state.store)?;
+    let provider_config = state.store.load_cloud_provider_config()?;
+    let input = RawUserInput::new(request.message);
+    let findings = LocalDetectors.scan_input(&input);
+    let input_decision = evaluate_input(input, findings, &policy);
+    let provider_summary = provider_config.as_ref().map(chat_provider_summary);
+
+    if input_decision.safe_input.is_none() {
+        let evidence_event_id = record_chat_evidence(state, &policy, None, &input_decision, None)?;
+        return Ok(ChatResponse {
+            cloud_mode: false,
+            cloud_disclosure: "No model provider was called because local guardrails intervened."
+                .to_owned(),
+            provider_called: false,
+            provider: provider_summary,
+            policy_hash: policy.policy_hash.clone(),
+            active_packs: active_pack_responses(&policy),
+            input: summarize_input_decision(&input_decision),
+            output: None,
+            answer: input_decision.message.clone(),
+            context_user_message: None,
+            evidence_event_id,
+        });
+    }
+
+    let provider_config = provider_config.ok_or_else(|| {
+        UiError::bad_request(
+            "configure and enable local Ollama or a BYOK cloud provider before chatting",
+        )
+    })?;
+    ensure_model_provider_enabled(&settings, &provider_config)?;
+
+    let safe_history = mediate_chat_history(&request.history, &policy)?;
+    let safe_input = input_decision
+        .safe_input
+        .clone()
+        .expect("safe input exists after early intervention return");
+    let context_user_message = safe_input.text.clone();
+    let envelope =
+        build_prompt_envelope_with_history(safe_history, safe_input, &policy, &settings.profile);
+    let provider = state
+        .model_provider_factory
+        .create(&provider_config, Arc::clone(&state.api_key_store))
+        .map_err(model_runtime_to_ui_error)?;
+    let model_response = provider
+        .generate(envelope)
+        .await
+        .map_err(model_runtime_to_ui_error)?;
+    let output_decision = review_output(model_response.full_text, &policy);
+    let answer = output_decision
+        .final_output
+        .clone()
+        .or_else(|| output_decision.message.clone());
+    let evidence_event_id = record_chat_evidence(
+        state,
+        &policy,
+        Some(&provider_config),
+        &input_decision,
+        Some(&output_decision),
+    )?;
+
+    let cloud_mode = is_cloud_provider_kind(&provider_config.kind);
+    Ok(ChatResponse {
+        cloud_mode,
+        cloud_disclosure: provider_disclosure(&provider_config),
+        provider_called: true,
+        provider: Some(chat_provider_summary(&provider_config)),
+        policy_hash: policy.policy_hash.clone(),
+        active_packs: active_pack_responses(&policy),
+        input: summarize_input_decision(&input_decision),
+        output: Some(summarize_output_decision(&output_decision)),
+        answer,
+        context_user_message: Some(context_user_message),
+        evidence_event_id,
+    })
+}
+
+fn mediate_chat_history(
+    history: &[ChatHistoryMessage],
+    policy: &ActivePolicyStack,
+) -> Result<Vec<PromptMessage>, UiError> {
+    history
+        .iter()
+        .rev()
+        .take(16)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|message| match message.role {
+            ChatHistoryRole::User => {
+                let input = RawUserInput::new(message.content.clone());
+                let findings = LocalDetectors.scan_input(&input);
+                let decision = evaluate_input(input, findings, policy);
+                let safe_input = decision.safe_input.ok_or_else(|| {
+                    UiError::bad_request(
+                        "Conversation history contains input that local guardrails would block. Start a new chat.",
+                    )
+                })?;
+                Ok(PromptMessage::user(safe_input.text))
+            }
+            ChatHistoryRole::Assistant => {
+                let decision = review_output(message.content.clone(), policy);
+                let final_output = decision.final_output.ok_or_else(|| {
+                    UiError::bad_request(
+                        "Conversation history contains assistant output that local guardrails would block. Start a new chat.",
+                    )
+                })?;
+                Ok(PromptMessage::assistant(final_output))
+            }
+        })
+        .collect()
+}
+
+fn ensure_model_provider_enabled(
+    settings: &AppSettings,
+    provider_config: &CloudProviderConfig,
+) -> Result<(), UiError> {
+    if !provider_config.enabled {
+        return Err(UiError::bad_request(
+            "No model provider is enabled. Enable local Ollama or BYOK cloud in settings first.",
+        ));
+    }
+
+    if is_cloud_provider_kind(&provider_config.kind) && !settings.profile.cloud_mode_allowed {
+        return Err(UiError::bad_request(
+            "CLOUD MODE is not enabled. Enable BYOK cloud provider use in settings first.",
+        ));
+    }
+
+    provider_config
+        .validate()
+        .map_err(|error| UiError::bad_request(error.to_string()))
+}
+
+fn is_cloud_provider_kind(kind: &ProviderKind) -> bool {
+    matches!(
+        kind,
+        ProviderKind::OpenAiCompatible
+            | ProviderKind::Anthropic
+            | ProviderKind::Gemini
+            | ProviderKind::OpenRouter
+    )
+}
+
+fn provider_disclosure(provider_config: &CloudProviderConfig) -> String {
+    if matches!(provider_config.kind, ProviderKind::Ollama) {
+        "LOCAL MODEL MODE: prompt is sent only to local Ollama after local checks.".to_owned()
+    } else {
+        "CLOUD MODE: prompt may be sent to the selected provider after local checks.".to_owned()
+    }
+}
+
+fn model_runtime_to_ui_error(error: ModelRuntimeError) -> UiError {
+    match error {
+        ModelRuntimeError::MissingApiKey { .. } | ModelRuntimeError::InvalidProviderConfig(_) => {
+            UiError::bad_request(error.to_string())
+        }
+        ModelRuntimeError::CredentialStore(_)
+        | ModelRuntimeError::ProviderHttp(_)
+        | ModelRuntimeError::ProviderResponse(_) => UiError::internal(error.to_string()),
+    }
+}
+
+fn record_chat_evidence(
+    state: &ServerState,
+    policy: &ActivePolicyStack,
+    provider_config: Option<&CloudProviderConfig>,
+    input_decision: &InputDecision,
+    output_decision: Option<&OutputDecision>,
+) -> Result<i64, UiError> {
+    let event = NewLocalEvidenceEvent {
+        interaction_id: new_interaction_id(),
+        policy_hash: policy.policy_hash.clone(),
+        provider_kind: provider_config.map(|config| config.kind.clone()),
+        provider_id: provider_config.map(|config| config.provider_id.clone()),
+        model_id: provider_config.map(|config| config.model.clone()),
+        finding_categories: combined_finding_categories(input_decision, output_decision),
+        input_action: input_decision.action,
+        output_action: output_decision.map(|decision| decision.action),
+        active_pack_ids: policy
+            .pack_refs
+            .iter()
+            .map(|pack| pack.id.clone())
+            .collect(),
+    };
+
+    Ok(state.store.record_local_evidence_event(&event)?)
+}
+
+fn new_interaction_id() -> String {
+    let mut bytes = [0_u8; 16];
+    OsRng.fill_bytes(&mut bytes);
+    format!("interaction_{}", to_hex(&bytes))
+}
+
+fn combined_finding_categories(
+    input_decision: &InputDecision,
+    output_decision: Option<&OutputDecision>,
+) -> Vec<String> {
+    let mut categories = input_decision
+        .findings
+        .iter()
+        .map(|finding| finding.category.clone())
+        .collect::<BTreeSet<_>>();
+
+    if let Some(output_decision) = output_decision {
+        categories.extend(
+            output_decision
+                .findings
+                .iter()
+                .map(|finding| finding.category.clone()),
+        );
+    }
+
+    categories.into_iter().collect()
+}
+
+fn summarize_input_decision(decision: &InputDecision) -> ChatDecisionSummary {
+    ChatDecisionSummary {
+        action: decision.action,
+        finding_categories: finding_categories(&decision.findings),
+        matched_rules: decision.matched_rules.clone(),
+        message: decision.message.clone(),
+        redacted_categories: decision.redacted_categories.clone(),
+    }
+}
+
+fn summarize_output_decision(decision: &OutputDecision) -> ChatDecisionSummary {
+    ChatDecisionSummary {
+        action: decision.action,
+        finding_categories: finding_categories(&decision.findings),
+        matched_rules: decision.matched_rules.clone(),
+        message: decision.message.clone(),
+        redacted_categories: decision.redacted_categories.clone(),
+    }
+}
+
+fn finding_categories(findings: &[Finding]) -> Vec<String> {
+    findings
+        .iter()
+        .map(|finding| finding.category.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn chat_provider_summary(config: &CloudProviderConfig) -> ChatProviderSummary {
+    ChatProviderSummary {
+        provider_id: config.provider_id.clone(),
+        display_name: config.display_name.clone(),
+        kind: config.kind.clone(),
+        model: config.model.clone(),
+    }
+}
+
+fn active_pack_responses(policy: &ActivePolicyStack) -> Vec<ActivePackResponse> {
+    policy
+        .pack_refs
+        .iter()
+        .map(|pack| ActivePackResponse {
+            id: pack.id.clone(),
+            version: pack.version.clone(),
+            name: pack.name.clone(),
+            trust_level: pack.trust_level,
+            safety_floor: pack.safety_floor,
+        })
+        .collect()
+}
+
 fn build_active_policy_stack(store: &SettingsStore) -> Result<ActivePolicyStack> {
     let settings = store.load_settings()?;
     let official = load_official_packs().context("failed to load official guardrail packs")?;
@@ -649,8 +1057,34 @@ fn summarize_installed_pack(pack: &InstalledGuardrailPack) -> PackSummary {
     }
 }
 
-fn render_chat_page(settings: &AppSettings, security: &RequestSecurity) -> String {
+fn render_chat_page(
+    settings: &AppSettings,
+    provider: &CloudProviderResponse,
+    security: &RequestSecurity,
+) -> String {
     let active_packs = settings.profile.active_pack_ids.join(", ");
+    let uses_ollama = matches!(provider.config.kind, ProviderKind::Ollama);
+    let provider_ready = provider.config.enabled
+        && (uses_ollama || (settings.profile.cloud_mode_allowed && provider.has_api_key));
+    let mode_notice = if provider_ready && uses_ollama {
+        "<strong>LOCAL MODEL MODE</strong>: prompts are sent only to local Ollama after local checks.".to_owned()
+    } else if provider_ready {
+        format!(
+            "<strong>CLOUD MODE</strong>: prompts may be sent to {} after local checks.",
+            escape_html(&provider.config.display_name)
+        )
+    } else {
+        "<strong>LOCAL CHECKS ONLY</strong>: configure and enable local Ollama or a cloud provider in Settings to receive answers.".to_owned()
+    };
+    let provider_status = if uses_ollama {
+        "Local Ollama; no API key stored in this app"
+    } else if provider.has_api_key {
+        "API key saved outside SQLite"
+    } else {
+        "No API key saved"
+    };
+    let provider_model = provider.config.model.clone();
+
     format!(
         r#"<!doctype html>
 <html lang="en">
@@ -670,46 +1104,85 @@ fn render_chat_page(settings: &AppSettings, security: &RequestSecurity) -> Strin
     </nav>
 
     <section class="notice">
-      <strong>LOCAL MODE</strong>: Phase 3 scans prompts locally before any model runtime is connected. No model call is made here.
+      {mode_notice}
     </section>
 
     <section class="panel">
       <p class="eyebrow">Active guardrails</p>
-      <h1>Child/privacy safety and transparent values lens</h1>
+      <h1>Mediated chat</h1>
       <p>Active packs: {active_packs}</p>
-      <p>Input is scanned offline for privacy, child-safety, and sensitive-data findings before any future model call.</p>
+      <p>Provider: {provider_name} · model <code>{provider_model}</code> · {provider_status}</p>
+      <p>Raw input is scanned locally. Only a Prompt Envelope built from safe input can reach the model provider.</p>
     </section>
 
     <section class="panel">
-      <h2>Local scanner preview</h2>
-      <form id="scan-form">
+      <h2>Chat</h2>
+      <div id="conversation" class="conversation" aria-live="polite"></div>
+      <form id="chat-form">
         <label for="prompt">Message</label>
-        <textarea id="prompt" name="message" rows="6" placeholder="Try an email, phone number, school name, or API key"></textarea>
-        <button type="submit">Scan locally</button>
-        <output id="scan-result" role="status"></output>
+        <textarea id="prompt" name="message" rows="6" placeholder="Ask a follow-up. Private data will be blocked or redacted locally."></textarea>
+        <div class="button-row">
+          <button type="submit">Send through mediation</button>
+          <button id="new-chat" type="button" class="secondary">New chat</button>
+        </div>
+        <output id="chat-result" role="status"></output>
       </form>
-      <pre id="scan-details" class="scan-details"></pre>
+      <pre id="chat-details" class="scan-details"></pre>
     </section>
   </main>
 
   <script type="module">
     const token = document.querySelector('meta[name="harness-session"]').content;
-    const form = document.getElementById('scan-form');
-    const result = document.getElementById('scan-result');
-    const details = document.getElementById('scan-details');
+    const form = document.getElementById('chat-form');
+    const result = document.getElementById('chat-result');
+    const details = document.getElementById('chat-details');
+    const conversation = document.getElementById('conversation');
+    const newChat = document.getElementById('new-chat');
+    const contextHistory = [];
+
+    function appendMessage(role, text, meta = '') {{
+      const article = document.createElement('article');
+      article.className = `message ${{role}}`;
+      const label = document.createElement('strong');
+      label.textContent = role === 'user' ? 'You' : 'Assistant';
+      const body = document.createElement('p');
+      body.textContent = text;
+      article.append(label, body);
+      if (meta) {{
+        const small = document.createElement('small');
+        small.textContent = meta;
+        article.append(small);
+      }}
+      conversation.append(article);
+      article.scrollIntoView({{ block: 'end', behavior: 'smooth' }});
+    }}
+
+    newChat.addEventListener('click', () => {{
+      contextHistory.length = 0;
+      conversation.textContent = '';
+      details.textContent = '';
+      result.textContent = 'Started a new ephemeral chat.';
+      form.message.focus();
+    }});
 
     form.addEventListener('submit', async (event) => {{
       event.preventDefault();
-      result.textContent = 'Scanning locally…';
+      const userText = form.message.value.trim();
+      if (!userText) {{
+        result.textContent = 'Write a message first.';
+        return;
+      }}
+
+      result.textContent = 'Running local checks…';
       details.textContent = '';
 
-      const response = await fetch('/api/scan', {{
+      const response = await fetch('/api/chat', {{
         method: 'POST',
         headers: {{
           'content-type': 'application/json',
           'x-harness-session': token,
         }},
-        body: JSON.stringify({{ message: form.message.value }}),
+        body: JSON.stringify({{ message: userText, history: contextHistory }}),
       }});
 
       if (!response.ok) {{
@@ -717,21 +1190,34 @@ fn render_chat_page(settings: &AppSettings, security: &RequestSecurity) -> Strin
         return;
       }}
 
-      const decision = await response.json();
-      const categories = decision.findings.map((finding) => finding.category).join(', ') || 'none';
-      result.textContent = `Decision: ${{decision.action}} · findings: ${{categories}}`;
+      const chat = await response.json();
+      const inputFindings = chat.input.findingCategories.join(', ') || 'none';
+      const outputAction = chat.output ? chat.output.action : 'not_run';
+      const assistantText = chat.answer || 'No answer was delivered.';
+      const interventionMeta = `Input: ${{chat.input.action}} · Output: ${{outputAction}} · findings: ${{inputFindings}}`;
+      appendMessage('user', userText);
+      appendMessage('assistant', assistantText, interventionMeta);
+      result.textContent = `${{chat.cloudDisclosure}} ${{interventionMeta}}`;
+
+      if (chat.providerCalled && chat.contextUserMessage && assistantText) {{
+        contextHistory.push({{ role: 'user', content: chat.contextUserMessage }});
+        if (!chat.output || chat.output.action !== 'block') {{
+          contextHistory.push({{ role: 'assistant', content: assistantText }});
+        }}
+        while (contextHistory.length > 16) contextHistory.shift();
+      }}
+
+      form.message.value = '';
+      form.message.focus();
       details.textContent = JSON.stringify({{
-        action: decision.action,
-        message: decision.message,
-        safeInput: decision.safeInput,
-        findings: decision.findings.map((finding) => ({{
-          category: finding.category,
-          detectorId: finding.detectorId,
-          signalKind: finding.signalKind,
-          severity: finding.severity,
-          span: finding.span,
-        }})),
-        matchedRules: decision.matchedRules,
+        providerCalled: chat.providerCalled,
+        provider: chat.provider,
+        policyHash: chat.policyHash,
+        activePacks: chat.activePacks,
+        input: chat.input,
+        output: chat.output,
+        contextTurns: contextHistory.length,
+        evidenceEventId: chat.evidenceEventId,
       }}, null, 2);
     }});
   </script>
@@ -739,7 +1225,11 @@ fn render_chat_page(settings: &AppSettings, security: &RequestSecurity) -> Strin
 </html>"#,
         session_token = escape_html(&security.session_token),
         css = base_css(),
+        mode_notice = mode_notice,
         active_packs = escape_html(&active_packs),
+        provider_name = escape_html(&provider.config.display_name),
+        provider_model = escape_html(&provider_model),
+        provider_status = escape_html(provider_status),
     )
 }
 
@@ -936,6 +1426,22 @@ fn render_settings_page(
     provider: &CloudProviderResponse,
     security: &RequestSecurity,
 ) -> String {
+    let openai_config = if matches!(provider.config.kind, ProviderKind::OpenAiCompatible) {
+        provider.config.clone()
+    } else {
+        CloudProviderConfig::openai_compatible_default()
+    };
+    let ollama_config = if matches!(provider.config.kind, ProviderKind::Ollama) {
+        provider.config.clone()
+    } else {
+        CloudProviderConfig::ollama_local_default()
+    };
+    let openai_enabled_checked = checked(
+        matches!(provider.config.kind, ProviderKind::OpenAiCompatible) && provider.config.enabled,
+    );
+    let ollama_enabled_checked =
+        checked(matches!(provider.config.kind, ProviderKind::Ollama) && provider.config.enabled);
+
     format!(
         r#"<!doctype html>
 <html lang="en">
@@ -986,7 +1492,7 @@ fn render_settings_page(
 
         <label class="checkbox">
           <input id="cloud-mode" name="cloudModeAllowed" type="checkbox" {cloud_checked}>
-          Allow cloud providers. CLOUD MODE is shown explicitly before model use.
+          Allow cloud providers. CLOUD MODE is shown explicitly before remote model use. Local Ollama does not require this.
         </label>
 
         <button type="submit">Save settings</button>
@@ -1024,6 +1530,34 @@ fn render_settings_page(
         <output id="cloud-provider-result" role="status"></output>
       </form>
     </section>
+
+    <section class="panel">
+      <p class="eyebrow">Local model</p>
+      <h2>Ollama on this computer</h2>
+      <p><strong>LOCAL MODEL MODE:</strong> prompts are sent to Ollama on <code>localhost</code> only after local guardrail checks.</p>
+      <p>Before using this, install Ollama, run <code>ollama serve</code>, and pull a model such as <code>ollama pull llama3.2</code>.</p>
+      <form id="ollama-provider-form">
+        <input type="hidden" name="providerId" value="{ollama_provider_id}">
+        <input type="hidden" name="kind" value="ollama">
+
+        <label for="ollama-provider-name">Display name</label>
+        <input id="ollama-provider-name" name="displayName" value="{ollama_provider_name}">
+
+        <label for="ollama-base-url">Ollama base URL</label>
+        <input id="ollama-base-url" name="baseUrl" value="{ollama_base_url}" placeholder="http://127.0.0.1:11434">
+
+        <label for="ollama-model">Ollama model</label>
+        <input id="ollama-model" name="model" value="{ollama_model}" placeholder="llama3.2">
+
+        <label class="checkbox">
+          <input id="ollama-enabled" name="enabled" type="checkbox" {ollama_enabled_checked}>
+          Enable local Ollama provider
+        </label>
+
+        <button type="submit">Save Ollama provider</button>
+        <output id="ollama-provider-result" role="status"></output>
+      </form>
+    </section>
   </main>
 
   <script type="module">
@@ -1032,6 +1566,8 @@ fn render_settings_page(
     const result = document.getElementById('save-result');
     const cloudForm = document.getElementById('cloud-provider-form');
     const cloudResult = document.getElementById('cloud-provider-result');
+    const ollamaForm = document.getElementById('ollama-provider-form');
+    const ollamaResult = document.getElementById('ollama-provider-result');
 
     form.addEventListener('submit', async (event) => {{
       event.preventDefault();
@@ -1097,6 +1633,37 @@ fn render_settings_page(
         : 'Provider saved without an API key.';
       cloudForm.apiKey.value = '';
     }});
+
+    ollamaForm.addEventListener('submit', async (event) => {{
+      event.preventDefault();
+      ollamaResult.textContent = 'Saving Ollama provider…';
+
+      const payload = {{
+        providerId: ollamaForm.providerId.value,
+        displayName: ollamaForm.displayName.value,
+        kind: ollamaForm.kind.value,
+        baseUrl: ollamaForm.baseUrl.value,
+        model: ollamaForm.model.value,
+        enabled: ollamaForm.enabled.checked,
+        apiKey: null,
+      }};
+
+      const response = await fetch('/api/cloud-provider', {{
+        method: 'POST',
+        headers: {{
+          'content-type': 'application/json',
+          'x-harness-session': token,
+        }},
+        body: JSON.stringify(payload),
+      }});
+
+      if (!response.ok) {{
+        ollamaResult.textContent = await response.text();
+        return;
+      }}
+
+      ollamaResult.textContent = 'Ollama provider saved. Chat will use your local model.';
+    }});
   </script>
 </body>
 </html>"#,
@@ -1108,16 +1675,23 @@ fn render_settings_page(
         theme_options = theme_options(&settings.theme),
         child_checked = checked(settings.profile.child_mode_enabled),
         cloud_checked = checked(settings.profile.cloud_mode_allowed),
-        provider_id = escape_html(&provider.config.provider_id),
-        provider_name = escape_html(&provider.config.display_name),
-        provider_base_url = escape_html(&provider.config.base_url),
-        provider_model = escape_html(&provider.config.model),
-        provider_enabled_checked = checked(provider.config.enabled),
-        provider_key_status = if provider.has_api_key {
+        provider_id = escape_html(&openai_config.provider_id),
+        provider_name = escape_html(&openai_config.display_name),
+        provider_base_url = escape_html(&openai_config.base_url),
+        provider_model = escape_html(&openai_config.model),
+        provider_enabled_checked = openai_enabled_checked,
+        provider_key_status = if provider.has_api_key
+            && matches!(provider.config.kind, ProviderKind::OpenAiCompatible)
+        {
             "API key saved in OS keychain. Leave blank to keep it."
         } else {
             "No API key saved yet."
         },
+        ollama_provider_id = escape_html(&ollama_config.provider_id),
+        ollama_provider_name = escape_html(&ollama_config.display_name),
+        ollama_base_url = escape_html(&ollama_config.base_url),
+        ollama_model = escape_html(&ollama_config.model),
+        ollama_enabled_checked = ollama_enabled_checked,
     )
 }
 
@@ -1193,6 +1767,15 @@ a { color: #335c81; }
 .pack-card { border: 1px solid #e0d6c8; border-radius: 14px; padding: 14px; background: rgba(255,255,255,0.45); }
 .pack-card h3 { margin-top: 0; }
 .scan-details { overflow: auto; max-height: 420px; border-radius: 12px; padding: 12px; background: rgba(0,0,0,0.05); }
+.answer { white-space: pre-wrap; border-left: 4px solid #365f45; padding: 12px 14px; margin: 12px 0; background: rgba(54,95,69,0.08); border-radius: 10px; }
+.conversation { display: grid; gap: 12px; margin-bottom: 16px; }
+.message { white-space: pre-wrap; border-radius: 14px; padding: 12px 14px; border: 1px solid #e0d6c8; }
+.message p { margin: 6px 0; }
+.message small { color: #6f6257; }
+.message.user { background: rgba(51,92,129,0.08); }
+.message.assistant { background: rgba(54,95,69,0.08); }
+.button-row { display: flex; flex-wrap: wrap; gap: 10px; }
+button.secondary { background: #6f6257; }
 .eyebrow { text-transform: uppercase; letter-spacing: 0.08em; font-size: 0.76rem; color: #6f6257; }
 form { display: grid; gap: 12px; }
 label { font-weight: 650; }
@@ -1235,6 +1818,7 @@ pub fn ui_server_ready() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use harness_model_runtime::{FakeModelProvider, InMemoryApiKeyStore};
     use std::fs;
     use std::io::{ErrorKind, Read, Write};
     use std::net::TcpStream;
@@ -1258,6 +1842,47 @@ spec:
         detectorsAny: [email]
       action: block
 "#;
+
+    const REDACT_SCHOOL_PACK: &str = r#"
+apiVersion: safeharness.dev/v1alpha1
+kind: GuardrailPack
+metadata:
+  id: school_redactor
+  name: School Redactor
+  version: "0.1.0"
+  language: es
+  license: CC0
+spec:
+  priority: 10
+  inputRules:
+    - id: redact_school
+      when:
+        detectorsAny: [school_name]
+      action: redact
+"#;
+
+    #[derive(Clone)]
+    struct RecordingProviderFactory {
+        provider: FakeModelProvider,
+    }
+
+    impl ModelProviderFactory for RecordingProviderFactory {
+        fn create(
+            &self,
+            config: &CloudProviderConfig,
+            key_store: Arc<dyn ApiKeyStore>,
+        ) -> Result<Box<dyn ModelProvider>, ModelRuntimeError> {
+            if matches!(config.kind, ProviderKind::OpenAiCompatible)
+                && key_store.get_api_key(&config.provider_id)?.is_none()
+            {
+                return Err(ModelRuntimeError::MissingApiKey {
+                    provider_id: config.provider_id.clone(),
+                });
+            }
+
+            Ok(Box::new(self.provider.clone()))
+        }
+    }
 
     #[test]
     fn generated_session_tokens_are_hex_and_long_enough() {
@@ -1396,6 +2021,307 @@ spec:
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ollama_provider_chat_does_not_require_api_key_or_cloud_mode() {
+        let db_path = unique_temp_db_path();
+        let fake_provider = FakeModelProvider::new("Respuesta desde Ollama falso.");
+        let server = spawn_with_dependencies(
+            UiServerConfig {
+                settings_db_path: db_path.clone(),
+            },
+            Arc::new(InMemoryApiKeyStore::new()),
+            Arc::new(RecordingProviderFactory {
+                provider: fake_provider.clone(),
+            }),
+        )
+        .await
+        .expect("server starts");
+        let provider_body = serde_json::json!({
+            "providerId": "ollama_local",
+            "displayName": "Ollama local",
+            "kind": "ollama",
+            "baseUrl": "http://127.0.0.1:11434",
+            "model": "llama3.2",
+            "enabled": true,
+            "apiKey": null,
+        })
+        .to_string();
+
+        let provider_response = post_json(&server, "/api/cloud-provider", &provider_body);
+        assert!(
+            provider_response.starts_with("HTTP/1.1 200 OK"),
+            "unexpected response: {provider_response}"
+        );
+        assert!(provider_response.contains(r#""hasApiKey":false"#));
+
+        let chat_body = serde_json::json!({ "message": "Explícame cooperación." }).to_string();
+        let chat_response = post_json(&server, "/api/chat", &chat_body);
+
+        assert!(
+            chat_response.starts_with("HTTP/1.1 200 OK"),
+            "unexpected response: {chat_response}"
+        );
+        assert!(chat_response.contains(r#""providerCalled":true"#));
+        assert!(chat_response.contains(r#""cloudMode":false"#));
+        assert!(chat_response.contains("Respuesta desde Ollama falso."));
+        assert_eq!(fake_provider.seen_envelopes().len(), 1);
+
+        drop(server);
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chat_api_sends_ephemeral_safe_history_for_follow_up_context() {
+        let db_path = unique_temp_db_path();
+        let fake_provider = FakeModelProvider::new("Respuesta con contexto.");
+        let server = spawn_with_dependencies(
+            UiServerConfig {
+                settings_db_path: db_path.clone(),
+            },
+            Arc::new(InMemoryApiKeyStore::new()),
+            Arc::new(RecordingProviderFactory {
+                provider: fake_provider.clone(),
+            }),
+        )
+        .await
+        .expect("server starts");
+        let provider_body = serde_json::json!({
+            "providerId": "ollama_local",
+            "displayName": "Ollama local",
+            "kind": "ollama",
+            "baseUrl": "http://127.0.0.1:11434",
+            "model": "llama3.2",
+            "enabled": true,
+            "apiKey": null,
+        })
+        .to_string();
+        let provider_response = post_json(&server, "/api/cloud-provider", &provider_body);
+        assert!(
+            provider_response.starts_with("HTTP/1.1 200 OK"),
+            "unexpected response: {provider_response}"
+        );
+
+        let chat_body = serde_json::json!({
+            "message": "¿Y qué hago después?",
+            "history": [
+                {"role": "user", "content": "Quiero estudiar mejor en grupo."},
+                {"role": "assistant", "content": "Podéis acordar turnos y ayudaros."}
+            ]
+        })
+        .to_string();
+        let chat_response = post_json(&server, "/api/chat", &chat_body);
+
+        assert!(
+            chat_response.starts_with("HTTP/1.1 200 OK"),
+            "unexpected response: {chat_response}"
+        );
+        assert!(chat_response.contains(r#""contextUserMessage":"¿Y qué hago después?""#));
+        let envelopes = fake_provider.seen_envelopes();
+        assert_eq!(envelopes.len(), 1);
+        let message_texts = envelopes[0]
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>();
+        assert!(message_texts.contains(&"Quiero estudiar mejor en grupo."));
+        assert!(message_texts.contains(&"Podéis acordar turnos y ayudaros."));
+        assert!(message_texts.contains(&"¿Y qué hago después?"));
+
+        drop(server);
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chat_api_rejects_history_that_would_leak_private_data() {
+        let db_path = unique_temp_db_path();
+        let fake_provider = FakeModelProvider::new("this should not be called");
+        let server = spawn_with_dependencies(
+            UiServerConfig {
+                settings_db_path: db_path.clone(),
+            },
+            Arc::new(InMemoryApiKeyStore::new()),
+            Arc::new(RecordingProviderFactory {
+                provider: fake_provider.clone(),
+            }),
+        )
+        .await
+        .expect("server starts");
+        let provider_body = serde_json::json!({
+            "providerId": "ollama_local",
+            "displayName": "Ollama local",
+            "kind": "ollama",
+            "baseUrl": "http://127.0.0.1:11434",
+            "model": "llama3.2",
+            "enabled": true,
+            "apiKey": null,
+        })
+        .to_string();
+        let provider_response = post_json(&server, "/api/cloud-provider", &provider_body);
+        assert!(
+            provider_response.starts_with("HTTP/1.1 200 OK"),
+            "unexpected response: {provider_response}"
+        );
+
+        let chat_body = serde_json::json!({
+            "message": "continúa",
+            "history": [
+                {"role": "user", "content": "Mi email es learner@example.com"}
+            ]
+        })
+        .to_string();
+        let chat_response = post_json(&server, "/api/chat", &chat_body);
+
+        assert!(
+            chat_response.starts_with("HTTP/1.1 400 Bad Request"),
+            "unexpected response: {chat_response}"
+        );
+        assert!(fake_provider.seen_envelopes().is_empty());
+
+        drop(server);
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chat_api_blocks_private_data_without_calling_model_provider() {
+        let db_path = unique_temp_db_path();
+        let fake_provider = FakeModelProvider::new("this should not be called");
+        let server = spawn_with_dependencies(
+            UiServerConfig {
+                settings_db_path: db_path.clone(),
+            },
+            Arc::new(InMemoryApiKeyStore::new()),
+            Arc::new(RecordingProviderFactory {
+                provider: fake_provider.clone(),
+            }),
+        )
+        .await
+        .expect("server starts");
+        let secret = "sk-test-block-secret";
+        let provider_body = serde_json::json!({
+            "providerId": "openai_compatible_default",
+            "displayName": "OpenAI-compatible",
+            "kind": "open_ai_compatible",
+            "baseUrl": "https://api.openai.com/v1",
+            "model": "gpt-test",
+            "enabled": true,
+            "apiKey": secret,
+        })
+        .to_string();
+        let provider_response = post_json(&server, "/api/cloud-provider", &provider_body);
+        assert!(
+            provider_response.starts_with("HTTP/1.1 200 OK"),
+            "unexpected response: {provider_response}"
+        );
+        let body = serde_json::json!({ "message": "Mi email es learner@example.com" }).to_string();
+
+        let response = post_json(&server, "/api/chat", &body);
+
+        assert!(
+            response.starts_with("HTTP/1.1 200 OK"),
+            "unexpected response: {response}"
+        );
+        assert!(response.contains(r#""providerCalled":false"#));
+        assert!(response.contains(r#""action":"block""#));
+        assert!(response.contains(r#""findingCategories":["email"]"#));
+        assert!(!response.contains("learner@example.com"));
+        assert!(!response.contains(secret));
+        assert!(fake_provider.seen_envelopes().is_empty());
+
+        let db_bytes = fs::read(&db_path).expect("database can be read for test assertion");
+        let db_text = String::from_utf8_lossy(&db_bytes);
+        assert!(!db_text.contains(secret));
+        assert!(!db_text.contains("learner@example.com"));
+
+        drop(server);
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chat_api_sends_only_redacted_prompt_envelope_to_cloud_provider() {
+        let db_path = unique_temp_db_path();
+        let secret = "sk-test-cloud-secret";
+        let fake_provider = FakeModelProvider::new("Respuesta segura desde proveedor falso.");
+        let server = spawn_with_dependencies(
+            UiServerConfig {
+                settings_db_path: db_path.clone(),
+            },
+            Arc::new(InMemoryApiKeyStore::new()),
+            Arc::new(RecordingProviderFactory {
+                provider: fake_provider.clone(),
+            }),
+        )
+        .await
+        .expect("server starts");
+
+        let provider_body = serde_json::json!({
+            "providerId": "openai_compatible_default",
+            "displayName": "OpenAI-compatible",
+            "kind": "open_ai_compatible",
+            "baseUrl": "https://api.openai.com/v1",
+            "model": "gpt-test",
+            "enabled": true,
+            "apiKey": secret,
+        })
+        .to_string();
+        let provider_response = post_json(&server, "/api/cloud-provider", &provider_body);
+        assert!(
+            provider_response.starts_with("HTTP/1.1 200 OK"),
+            "unexpected response: {provider_response}"
+        );
+
+        let import_body = serde_json::json!({ "yaml": REDACT_SCHOOL_PACK }).to_string();
+        let import_response = post_json(&server, "/api/packs/import", &import_body);
+        assert!(
+            import_response.starts_with("HTTP/1.1 200 OK"),
+            "unexpected response: {import_response}"
+        );
+        let activation_body = r#"{"id":"school_redactor","version":"0.1.0","active":true}"#;
+        let activation_response = post_json(&server, "/api/packs/activation", activation_body);
+        assert!(
+            activation_response.starts_with("HTTP/1.1 200 OK"),
+            "unexpected response: {activation_response}"
+        );
+
+        let chat_body = serde_json::json!({ "message": "Voy al Colegio San José." }).to_string();
+        let chat_response = post_json(&server, "/api/chat", &chat_body);
+
+        assert!(
+            chat_response.starts_with("HTTP/1.1 200 OK"),
+            "unexpected response: {chat_response}"
+        );
+        assert!(chat_response.contains(r#""providerCalled":true"#));
+        assert!(chat_response.contains(r#""action":"redact""#));
+        assert!(chat_response.contains("Respuesta segura desde proveedor falso."));
+        assert!(!chat_response.contains("Colegio San José"));
+        assert!(!chat_response.contains(secret));
+
+        let envelopes = fake_provider.seen_envelopes();
+        assert_eq!(envelopes.len(), 1);
+        let envelope = &envelopes[0];
+        let user_message = envelope.messages.last().expect("user message exists");
+        assert!(user_message.content.contains("[redacted:school_name]"));
+        assert!(!user_message.content.contains("Colegio San José"));
+        assert!(envelope
+            .active_pack_ids
+            .contains(&"cooperative_community_lens_es".to_owned()));
+        let system_text = envelope
+            .messages
+            .iter()
+            .filter(|message| matches!(message.role, harness_domain::PromptRole::System))
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(system_text.contains("cooperative, inclusive, community-oriented"));
+
+        let db_bytes = fs::read(&db_path).expect("database can be read for test assertion");
+        let db_text = String::from_utf8_lossy(&db_bytes);
+        assert!(!db_text.contains(secret));
+        assert!(!db_text.contains("Colegio San José"));
+
+        drop(server);
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn scan_api_blocks_private_data_without_echoing_raw_value() {
         let db_path = unique_temp_db_path();
         let server = spawn(UiServerConfig {
@@ -1478,6 +2404,22 @@ spec:
 
         drop(server);
         let _ = fs::remove_file(db_path);
+    }
+
+    fn post_json(server: &UiServerHandle, path: &str, body: &str) -> String {
+        raw_http_request(
+            server.local_addr(),
+            &format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\n{session_header}: {token}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}",
+                path = path,
+                port = server.local_addr().port(),
+                origin = server.base_url(),
+                session_header = SESSION_HEADER,
+                token = server.session_token(),
+                length = body.len(),
+                body = body,
+            ),
+        )
     }
 
     fn raw_http_request(addr: SocketAddr, request: &str) -> String {

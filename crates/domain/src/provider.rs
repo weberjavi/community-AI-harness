@@ -9,6 +9,7 @@ pub enum ProviderKind {
     Anthropic,
     Gemini,
     OpenRouter,
+    Ollama,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -52,6 +53,17 @@ impl CloudProviderConfig {
         }
     }
 
+    pub fn ollama_local_default() -> Self {
+        Self {
+            provider_id: "ollama_local".to_owned(),
+            display_name: "Ollama local".to_owned(),
+            kind: ProviderKind::Ollama,
+            base_url: "http://127.0.0.1:11434".to_owned(),
+            model: "llama3.2".to_owned(),
+            enabled: false,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), CloudProviderConfigError> {
         if self.provider_id.trim().is_empty() {
             return Err(CloudProviderConfigError::MissingProviderId);
@@ -59,17 +71,29 @@ impl CloudProviderConfig {
         if self.display_name.trim().is_empty() {
             return Err(CloudProviderConfigError::MissingDisplayName);
         }
-        if self.model.trim().is_empty() {
-            return Err(CloudProviderConfigError::MissingModel);
-        }
-        if !matches!(self.kind, ProviderKind::OpenAiCompatible) {
-            return Err(CloudProviderConfigError::UnsupportedCloudKind);
-        }
-        if !(self.base_url.starts_with("https://")
-            || self.base_url.starts_with("http://127.0.0.1")
-            || self.base_url.starts_with("http://localhost"))
-        {
-            return Err(CloudProviderConfigError::InvalidBaseUrl);
+        match self.kind {
+            ProviderKind::OpenAiCompatible => {
+                if self.model.trim().is_empty() {
+                    return Err(CloudProviderConfigError::MissingModel);
+                }
+                if !(self.base_url.starts_with("https://")
+                    || self.base_url.starts_with("http://127.0.0.1")
+                    || self.base_url.starts_with("http://localhost"))
+                {
+                    return Err(CloudProviderConfigError::InvalidBaseUrl);
+                }
+            }
+            ProviderKind::Ollama => {
+                if self.model.trim().is_empty() {
+                    return Err(CloudProviderConfigError::MissingModel);
+                }
+                if !(self.base_url.starts_with("http://127.0.0.1")
+                    || self.base_url.starts_with("http://localhost"))
+                {
+                    return Err(CloudProviderConfigError::InvalidBaseUrl);
+                }
+            }
+            _ => return Err(CloudProviderConfigError::UnsupportedCloudKind),
         }
         Ok(())
     }
@@ -92,14 +116,42 @@ impl fmt::Display for CloudProviderConfigError {
             Self::MissingModel => write!(f, "provider model is required"),
             Self::UnsupportedCloudKind => write!(
                 f,
-                "only OpenAI-compatible cloud providers are supported first"
+                "only OpenAI-compatible and local Ollama providers are supported first"
             ),
             Self::InvalidBaseUrl => write!(
                 f,
-                "cloud provider base URL must be https, localhost, or 127.0.0.1"
+                "provider base URL must be https for cloud providers or localhost/127.0.0.1 for local providers"
             ),
         }
     }
 }
 
 impl std::error::Error for CloudProviderConfigError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ollama_local_provider_requires_only_local_url_and_model() {
+        let config = CloudProviderConfig::ollama_local_default();
+
+        assert_eq!(config.kind, ProviderKind::Ollama);
+        assert_eq!(config.base_url, "http://127.0.0.1:11434");
+        assert_eq!(config.model, "llama3.2");
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn openai_compatible_provider_still_requires_model_and_https_or_local_url() {
+        let config = CloudProviderConfig {
+            model: String::new(),
+            ..CloudProviderConfig::openai_compatible_default()
+        };
+
+        assert_eq!(
+            config.validate(),
+            Err(CloudProviderConfigError::MissingModel)
+        );
+    }
+}

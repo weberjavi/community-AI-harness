@@ -5,8 +5,8 @@
 //! can evolve without leaking SQLite details into core vocabulary.
 
 use anyhow::{bail, Context, Result};
-use harness_domain::{AppSettings, CloudProviderConfig};
-use harness_packs::{GuardrailPack, PackSource, PackTrustLevel, ValidatedPack};
+use harness_domain::{AppSettings, CloudProviderConfig, ProviderKind};
+use harness_packs::{GuardrailPack, InterventionAction, PackSource, PackTrustLevel, ValidatedPack};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,6 +25,19 @@ pub struct InstalledGuardrailPack {
     pub source: PackSource,
     pub source_sha256: String,
     pub active: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NewLocalEvidenceEvent {
+    pub interaction_id: String,
+    pub policy_hash: String,
+    pub provider_kind: Option<ProviderKind>,
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
+    pub finding_categories: Vec<String>,
+    pub input_action: InterventionAction,
+    pub output_action: Option<InterventionAction>,
+    pub active_pack_ids: Vec<String>,
 }
 
 impl SettingsStore {
@@ -97,10 +110,13 @@ impl SettingsStore {
             .optional()
             .context("failed to read cloud provider config")?;
 
-        json.map(|json| {
-            serde_json::from_str(&json).context("stored cloud provider config is invalid JSON")
-        })
-        .transpose()
+        match json {
+            Some(json) => match serde_json::from_str(&json) {
+                Ok(config) => Ok(Some(config)),
+                Err(_) => Ok(None),
+            },
+            None => Ok(None),
+        }
     }
 
     pub fn save_cloud_provider_config(&self, config: &CloudProviderConfig) -> Result<()> {
@@ -226,6 +242,51 @@ impl SettingsStore {
         Ok(())
     }
 
+    pub fn record_local_evidence_event(&self, event: &NewLocalEvidenceEvent) -> Result<i64> {
+        let provider_kind_json = event
+            .provider_kind
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .context("failed to encode evidence provider kind")?;
+        let finding_categories_json = serde_json::to_string(&event.finding_categories)
+            .context("failed to encode evidence finding categories")?;
+        let input_action_json = serde_json::to_string(&event.input_action)
+            .context("failed to encode evidence input action")?;
+        let output_action_json = event
+            .output_action
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .context("failed to encode evidence output action")?;
+        let active_pack_ids_json = serde_json::to_string(&event.active_pack_ids)
+            .context("failed to encode evidence active packs")?;
+        let connection = self.connection()?;
+
+        connection
+            .execute(
+                "INSERT INTO local_evidence_events (
+                   interaction_id, occurred_at, policy_hash, provider_kind_json,
+                   provider_id, model_id, finding_categories_json, input_action_json,
+                   output_action_json, active_pack_ids_json
+                 ) VALUES (?1, datetime('now'), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    &event.interaction_id,
+                    &event.policy_hash,
+                    &provider_kind_json,
+                    &event.provider_id,
+                    &event.model_id,
+                    &finding_categories_json,
+                    &input_action_json,
+                    &output_action_json,
+                    &active_pack_ids_json,
+                ],
+            )
+            .context("failed to record local evidence event")?;
+
+        Ok(connection.last_insert_rowid())
+    }
+
     fn migrate(&self) -> Result<()> {
         let connection = self.connection()?;
         connection
@@ -254,6 +315,19 @@ impl SettingsStore {
                    provider_id TEXT NOT NULL,
                    config_json TEXT NOT NULL,
                    updated_at TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS local_evidence_events (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   interaction_id TEXT NOT NULL,
+                   occurred_at TEXT NOT NULL,
+                   policy_hash TEXT NOT NULL,
+                   provider_kind_json TEXT,
+                   provider_id TEXT,
+                   model_id TEXT,
+                   finding_categories_json TEXT NOT NULL,
+                   input_action_json TEXT NOT NULL,
+                   output_action_json TEXT,
+                   active_pack_ids_json TEXT NOT NULL
                  );",
             )
             .context("failed to migrate local settings store")?;
@@ -373,6 +447,37 @@ spec:
         let db_text = String::from_utf8_lossy(&db_bytes);
         assert!(!db_text.contains("sk-test"));
         assert!(!db_text.to_lowercase().contains("api_key"));
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn records_metadata_only_local_evidence_events() {
+        let path = unique_temp_db_path();
+        let store = SettingsStore::open(&path).expect("store opens");
+        let raw_secret = "learner@example.com";
+        let event = NewLocalEvidenceEvent {
+            interaction_id: "interaction-test".to_owned(),
+            policy_hash: "policy-hash".to_owned(),
+            provider_kind: Some(ProviderKind::OpenAiCompatible),
+            provider_id: Some("openai_compatible_default".to_owned()),
+            model_id: Some("gpt-test".to_owned()),
+            finding_categories: vec!["email".to_owned()],
+            input_action: InterventionAction::Block,
+            output_action: None,
+            active_pack_ids: vec!["safety_floor_es".to_owned()],
+        };
+
+        let event_id = store
+            .record_local_evidence_event(&event)
+            .expect("evidence event records");
+
+        assert!(event_id > 0);
+        let db_bytes = fs::read(&path).expect("database can be read for test assertion");
+        let db_text = String::from_utf8_lossy(&db_bytes);
+        assert!(db_text.contains("interaction-test"));
+        assert!(db_text.contains("email"));
+        assert!(!db_text.contains(raw_secret));
 
         let _ = fs::remove_file(path);
     }

@@ -6,10 +6,12 @@
 
 mod credentials;
 mod error;
+mod ollama;
 mod openai_compatible;
 mod provider;
 
 pub use credentials::{ApiKeyStore, InMemoryApiKeyStore, KeychainApiKeyStore};
 pub use error::ModelRuntimeError;
+pub use ollama::OllamaProvider;
 pub use openai_compatible::OpenAiCompatibleProvider;
 pub use provider::{FakeModelProvider, ModelProvider, ModelResponse, ModelToken};
