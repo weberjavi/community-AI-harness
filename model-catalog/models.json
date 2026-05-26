@@ -1,0 +1,38 @@
+{
+  "version": "0.1.0",
+  "notes": "Placeholder model catalog. Replace URLs/checksums after evaluating model quality, license, Spanish performance, and hardware requirements.",
+  "models": [
+    {
+      "id": "starter-balanced-placeholder",
+      "name": "Starter Balanced GGUF Placeholder",
+      "family": "to-be-selected",
+      "format": "gguf",
+      "profile": "balanced",
+      "recommended": true,
+      "downloadUrl": "https://example.invalid/replace-with-real-model.gguf",
+      "sha256": "replace-with-real-sha256",
+      "sizeBytes": 0,
+      "license": "to-be-confirmed",
+      "minRamGb": 8,
+      "contextTokens": 4096,
+      "languages": ["es", "en"],
+      "status": "placeholder"
+    },
+    {
+      "id": "starter-lite-placeholder",
+      "name": "Starter Lite GGUF Placeholder",
+      "family": "to-be-selected",
+      "format": "gguf",
+      "profile": "lite",
+      "recommended": false,
+      "downloadUrl": "https://example.invalid/replace-with-real-lite-model.gguf",
+      "sha256": "replace-with-real-sha256",
+      "sizeBytes": 0,
+      "license": "to-be-confirmed",
+      "minRamGb": 4,
+      "contextTokens": 4096,
+      "languages": ["es", "en"],
+      "status": "placeholder"
+    }
+  ]
+}

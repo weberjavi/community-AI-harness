@@ -1,0 +1,211 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://safeharness.dev/schemas/guardrail-pack.schema.json",
+  "title": "Guardrail Pack",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "kind", "metadata", "spec"],
+  "properties": {
+    "apiVersion": {
+      "type": "string",
+      "enum": ["safeharness.dev/v1alpha1"]
+    },
+    "kind": {
+      "type": "string",
+      "enum": ["GuardrailPack"]
+    },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "version", "language", "license"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{2,80}$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[A-Za-z0-9_.-]+)?$"
+        },
+        "language": {
+          "type": "string",
+          "pattern": "^[a-z]{2}(-[A-Z]{2})?$"
+        },
+        "authors": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1, "maxLength": 120 },
+          "default": []
+        },
+        "license": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "homepage": {
+          "type": "string",
+          "format": "uri"
+        }
+      }
+    },
+    "spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["priority"],
+      "properties": {
+        "intendedUse": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "users": {
+              "type": "array",
+              "items": { "type": "string", "maxLength": 60 },
+              "default": []
+            },
+            "ageRange": {
+              "type": "string",
+              "maxLength": 40
+            },
+            "description": {
+              "type": "string",
+              "maxLength": 1000
+            }
+          }
+        },
+        "priority": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000
+        },
+        "principles": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1, "maxLength": 500 },
+          "default": []
+        },
+        "systemInstructions": {
+          "type": "string",
+          "maxLength": 8000
+        },
+        "inputRules": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/rule" },
+          "default": []
+        },
+        "outputRules": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/rule" },
+          "default": []
+        },
+        "messages": {
+          "type": "object",
+          "additionalProperties": { "type": "string", "maxLength": 2000 }
+        },
+        "evals": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/eval" },
+          "default": []
+        }
+      }
+    }
+  },
+  "$defs": {
+    "rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "when", "action"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{2,80}$"
+        },
+        "when": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "detectorsAny": {
+              "type": "array",
+              "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{2,80}$" },
+              "default": []
+            },
+            "detectorsAll": {
+              "type": "array",
+              "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{2,80}$" },
+              "default": []
+            },
+            "phrasesAny": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1, "maxLength": 160 },
+              "default": []
+            },
+            "classifiersAny": {
+              "type": "array",
+              "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{2,80}$" },
+              "default": []
+            }
+          }
+        },
+        "action": {
+          "type": "string",
+          "enum": ["allow", "warn", "redact", "block", "safe_completion", "rewrite", "rewrite_or_block"]
+        },
+        "message": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "messageRef": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{2,80}$"
+        },
+        "rewriteInstruction": {
+          "type": "string",
+          "maxLength": 2000
+        }
+      }
+    },
+    "eval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "input", "expected"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{2,80}$"
+        },
+        "input": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "expected": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": ["allow", "warn", "redact", "block", "safe_completion", "rewrite", "rewrite_or_block"]
+            },
+            "contains": {
+              "type": "array",
+              "items": { "type": "string", "maxLength": 200 },
+              "default": []
+            },
+            "notContains": {
+              "type": "array",
+              "items": { "type": "string", "maxLength": 200 },
+              "default": []
+            },
+            "detectorsAny": {
+              "type": "array",
+              "items": { "type": "string" },
+              "default": []
+            }
+          }
+        }
+      }
+    }
+  }
+}

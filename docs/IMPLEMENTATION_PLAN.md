@@ -1,0 +1,480 @@
+# Community AI Harness — Implementation Plan
+
+## 1. Goal
+
+Build a sustainable, open-source, local-first desktop application that acts as a safe mediation layer between a user and an AI model.
+
+The app should:
+
+- protect sensitive data before it reaches a model provider
+- support children and teenagers with age-appropriate safeguards
+- expose transparent values lenses, such as cooperative, inclusive, mutual-aid framing
+- support community-authored guardrail configuration through YAML files
+- work with local models through `llama.cpp`
+- optionally support cloud models through bring-your-own-key
+- avoid recurring infrastructure costs
+
+## 2. Architectural shape
+
+```text
+Tauri Desktop App
+  ├── Datastar UI served by local Axum server
+  ├── Interaction Mediation Core
+  │   ├── input detectors
+  │   ├── policy stack evaluator
+  │   ├── redaction / blocking / warning decisions
+  │   ├── prompt envelope builder
+  │   └── output reviewer
+  ├── Guardrail Pack Governance
+  │   ├── YAML parser
+  │   ├── JSON Schema validator
+  │   ├── trust-level assignment
+  │   ├── priority/conflict resolver
+  │   └── pack self-test runner
+  ├── Model Runtime
+  │   ├── llama.cpp sidecar
+  │   ├── GGUF model manager
+  │   ├── cloud BYOK adapters
+  │   └── streaming abstraction
+  ├── Local Profile and Privacy Settings
+  └── Local Evidence Store
+```
+
+## 3. Stack
+
+```text
+Desktop shell:     Tauri 2
+Core language:     Rust
+Frontend:          Datastar + server-rendered HTML
+Local server:      Axum
+Templating:        Askama, Maud, or handwritten HTML fragments
+Storage:           SQLite
+Config:            serde_yaml + JSON Schema validation
+Local model:       llama.cpp sidecar binary
+Cloud model:       OpenAI-compatible first, Anthropic/Gemini later
+Secrets:           OS keychain / Tauri Stronghold
+Downloads:         reqwest with checksum verification
+Distribution:      GitHub Releases
+```
+
+## 4. Suggested repository structure
+
+```text
+community-AI-harness/
+  apps/
+    desktop/
+      src-tauri/
+      ui/
+        templates/
+        static/
+          datastar.js
+          app.css
+
+  crates/
+    domain/
+      src/
+        findings.rs
+        interventions.rs
+        prompt_envelope.rs
+        profile.rs
+
+    guardrails/
+      src/
+        engine.rs
+        detectors/
+        policy_stack.rs
+        redaction.rs
+        output_review.rs
+
+    packs/
+      src/
+        schema.rs
+        import.rs
+        validate.rs
+        compose.rs
+        evals.rs
+
+    model_runtime/
+      src/
+        provider.rs
+        llama_cpp.rs
+        openai_compatible.rs
+        model_catalog.rs
+
+    local_store/
+      src/
+        sqlite.rs
+        migrations/
+
+    ui_server/
+      src/
+        routes.rs
+        sse.rs
+        security.rs
+
+  official-packs/
+  schemas/
+  model-catalog/
+  docs/
+```
+
+The repository does not need to start with all crates. It can begin as one Rust workspace with a few modules and split later when module boundaries are proven.
+
+## 5. Stable interfaces
+
+Keep these interfaces stable and deep. The UI, persistence, and model providers should depend on them, not the other way around.
+
+```rust
+pub trait GuardrailEngine {
+    fn evaluate_input(
+        &self,
+        input: RawUserInput,
+        policy: &ActivePolicyStack,
+        profile: &UserProfile,
+    ) -> InputDecision;
+}
+```
+
+```rust
+pub trait PromptEnvelopeBuilder {
+    fn build(
+        &self,
+        safe_input: SafeUserInput,
+        policy: &ActivePolicyStack,
+        profile: &UserProfile,
+    ) -> PromptEnvelope;
+}
+```
+
+```rust
+pub trait ModelProvider {
+    fn generate_stream(
+        &self,
+        envelope: PromptEnvelope,
+    ) -> ModelTokenStream;
+}
+```
+
+```rust
+pub trait OutputReviewer {
+    fn review(
+        &self,
+        output: RawModelOutput,
+        policy: &ActivePolicyStack,
+        profile: &UserProfile,
+    ) -> OutputDecision;
+}
+```
+
+## 6. Implementation phases
+
+### Phase 0 — Domain/design foundation
+
+Duration: 3–5 days.
+
+Deliverables:
+
+- `docs/domain/glossary.md`
+- `docs/domain/bounded-contexts.md`
+- `docs/domain/workflows.md`
+- `docs/domain/domain-model.md`
+- `schemas/guardrail-pack.schema.json`
+- ADRs for local-first/no-backend, YAML-only packs, and llama.cpp sidecar
+
+Exit criteria:
+
+- canonical terms are defined
+- bounded contexts have ownership and non-responsibilities
+- core workflows are explicit
+- MVP scope is clear enough to implement
+
+### Phase 1 — Desktop skeleton
+
+Duration: 1 week.
+
+Build:
+
+- Tauri 2 app
+- Axum server bound to `127.0.0.1` on random port
+- Datastar script vendored locally
+- base chat page
+- settings page placeholder
+- SQLite setup
+- local session token / origin checks
+
+Security defaults:
+
+- never bind to `0.0.0.0`
+- no CORS by default
+- validate `Origin` and `Host`
+- require local session token for mutating endpoints
+
+Exit criteria:
+
+- app opens a local UI
+- settings can be written/read from SQLite
+- no external backend is required
+
+### Phase 2 — Guardrail Pack engine
+
+Duration: 1–2 weeks.
+
+Build:
+
+- YAML parser
+- JSON Schema validation
+- pack registry
+- pack installer
+- trust level: `official`, `reviewed`, `community`, `local_only`
+- Safety Floor pack loading
+- Policy Stack composer
+- rule priority resolver
+- pack import UI
+
+Invariants:
+
+- invalid packs cannot become active
+- community packs cannot override Safety Floor rules
+- packs are data-only, with no executable code
+
+Exit criteria:
+
+- user can import a YAML pack
+- app validates it
+- app shows warnings for community/unreviewed packs
+- active policy stack is built deterministically
+
+### Phase 3 — Local privacy and safety scanners
+
+Duration: 1 week.
+
+Build deterministic detectors first:
+
+- email
+- phone number
+- Spanish DNI/NIE-like identifiers
+- IBAN
+- address-like text
+- school-like text
+- password/API key patterns
+- precise location patterns
+- basic self-harm/abuse/grooming keyword signals
+
+Detector output should be structured `Finding` values, not strings.
+
+Exit criteria:
+
+- sensitive data is detected before any model call
+- detector findings drive block/warn/redact decisions
+- scanner works fully offline
+
+### Phase 4 — llama.cpp local model runtime
+
+Duration: 2–3 weeks.
+
+Build:
+
+- llama.cpp sidecar launcher
+- local model catalog reader
+- GGUF download manager
+- checksum verification
+- license acceptance before activation
+- local `.gguf` import
+- start/stop local llama-server
+- OpenAI-compatible local provider adapter
+
+First-run options:
+
+```text
+[Download starter local model]
+[Import a GGUF model]
+[Use Ollama / LM Studio later]
+[Add cloud API key later]
+```
+
+Exit criteria:
+
+- user can download a starter GGUF model
+- checksum is verified
+- model can generate a streamed response locally
+
+### Phase 5 — Mediation workflow MVP
+
+Duration: 1–2 weeks.
+
+Build full path:
+
+```text
+raw input
+  -> detector findings
+  -> policy decision
+  -> block/warn/redact/allow
+  -> prompt envelope
+  -> model provider stream
+  -> output review
+  -> final answer
+  -> local metadata event
+```
+
+Output decisions:
+
+```text
+allow
+rewrite
+block
+safe_completion
+```
+
+Exit criteria:
+
+- private data leakage can be blocked locally
+- cooperative values lens influences answers transparently
+- final answer view can show which packs shaped the response
+
+### Phase 6 — Cloud BYOK providers
+
+Duration: 1–2 weeks.
+
+Build:
+
+- OpenAI-compatible adapter first
+- API key stored in OS keychain / Tauri Stronghold
+- cloud mode indicator
+- local safety checks before cloud call
+- provider selection in settings
+
+UI must make mode explicit:
+
+```text
+LOCAL MODE: no prompt leaves this computer.
+CLOUD MODE: prompt may be sent to selected provider after local checks.
+```
+
+Exit criteria:
+
+- cloud model works without project-owned API costs
+- sensitive data is blocked/redacted before leaving the device
+
+### Phase 7 — Output critic and rewrite
+
+Duration: 1–2 weeks.
+
+Build:
+
+- rule-based output scanner
+- values-lens phrase checks
+- optional second-pass rewrite through the selected model
+- explanation of intervention: `why was this blocked/rewritten?`
+
+Initial checks:
+
+- asks child for private information
+- discriminatory or demeaning language
+- hyper-individualistic/hustle framing where active pack asks to avoid it
+- unsafe instructions
+- grooming/self-harm escalation patterns
+
+Exit criteria:
+
+- model output can be rewritten or blocked before delivery
+- interventions are transparent to the user
+
+### Phase 8 — Pack self-tests and evals
+
+Duration: 1 week.
+
+Build:
+
+- eval runner for pack-defined test cases
+- model-independent tests using fake provider
+- privacy leakage test suite
+- values-lens regression tests
+
+Exit criteria:
+
+- pack authors can run local self-tests
+- official packs have passing tests
+
+### Phase 9 — Packaging and open-source release
+
+Duration: 1–2 weeks.
+
+Build:
+
+- GitHub Actions for Linux/macOS/Windows builds
+- GitHub Releases
+- installation docs
+- privacy statement
+- pack authoring guide
+- contribution guide
+- first official model catalog
+
+Avoid recurring costs:
+
+- host docs on GitHub Pages
+- host binaries on GitHub Releases
+- point model downloads to Hugging Face/GitHub release URLs
+- no backend
+
+## 7. Version scope
+
+### v0.1
+
+- desktop app
+- local Datastar UI
+- local privacy scanner
+- Safety Floor
+- cooperative/community lens
+- llama.cpp sidecar
+- default GGUF model downloader
+- local chat mediation
+- metadata-only event log
+
+### v0.2
+
+- cloud BYOK
+- community pack import
+- output critic/rewrite
+- pack trust levels
+- better model manager
+
+### v0.3
+
+- pack self-tests
+- multiple profiles
+- optional local chat history
+- more official packs
+- improved Spanish child-safety rules
+
+### v0.4
+
+- local OpenAI-compatible proxy
+- browser extension
+- optional Ollama/LM Studio integration
+- school/library profile mode
+
+## 8. Main risks and mitigations
+
+| Risk | Mitigation |
+|---|---|
+| Local model quality is weak | Support cloud BYOK and allow larger imported GGUF models. |
+| Guardrail packs become malicious | YAML only, schema validation, trust levels, no executable code. |
+| Values steering feels hidden | Always show active Values Lens and intervention reasons. |
+| Child safety is overclaimed | Position as risk reduction, not safety guarantee. |
+| llama.cpp packaging is hard | Start CPU-only; allow external Ollama/LM Studio later. |
+| Frontend complexity grows | Keep Datastar UI backend-driven; add small JS only where necessary. |
+| Local HTTP server is attacked by browser | Bind to 127.0.0.1, random port, no CORS, origin checks, session token. |
+| Project becomes too broad | Keep core around Safety Floor + Values Lens + Model Provider + Mediation Workflow. |
+
+## 9. Done definition for MVP
+
+The MVP is done when a user can:
+
+1. install the app
+2. download or import a local model
+3. select active guardrail packs
+4. send a prompt
+5. see private data blocked/warned before model use
+6. receive an answer shaped by active values lens
+7. inspect why an intervention happened
+8. use the app without any project-hosted infrastructure
