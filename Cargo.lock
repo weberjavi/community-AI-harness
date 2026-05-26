@@ -1341,6 +1341,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness_guardrails"
+version = "0.1.0"
+dependencies = [
+ "harness_domain",
+ "harness_packs",
+ "regex",
+ "serde",
+]
+
+[[package]]
 name = "harness_local_store"
 version = "0.1.0"
 dependencies = [
