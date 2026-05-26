@@ -1,4 +1,6 @@
-use crate::{ApiKeyStore, ModelProvider, ModelProviderHealth, ModelResponse, ModelRuntimeError};
+use crate::{
+    ApiKeyStore, ModelProvider, ModelProviderHealth, ModelResponse, ModelRuntimeError, ModelToken,
+};
 use async_trait::async_trait;
 use harness_domain::{CloudProviderConfig, PromptEnvelope, PromptRole};
 use reqwest::Client;
@@ -46,9 +48,21 @@ impl OpenAiCompatibleProvider {
     }
 
     fn request_for_envelope(&self, envelope: PromptEnvelope) -> OpenAiChatRequest {
+        self.request_for_envelope_with_stream(envelope, false)
+    }
+
+    fn stream_request_for_envelope(&self, envelope: PromptEnvelope) -> OpenAiChatRequest {
+        self.request_for_envelope_with_stream(envelope, true)
+    }
+
+    fn request_for_envelope_with_stream(
+        &self,
+        envelope: PromptEnvelope,
+        stream: bool,
+    ) -> OpenAiChatRequest {
         OpenAiChatRequest {
             model: self.model.clone(),
-            stream: false,
+            stream,
             messages: envelope
                 .messages
                 .into_iter()
@@ -144,6 +158,50 @@ impl ModelProvider for OpenAiCompatibleProvider {
 
         Ok(ModelResponse::from_full_text(content))
     }
+
+    async fn generate_stream(
+        &self,
+        envelope: PromptEnvelope,
+        on_token: &mut (dyn FnMut(ModelToken) -> Result<(), ModelRuntimeError> + Send),
+    ) -> Result<ModelResponse, ModelRuntimeError> {
+        let request = self.stream_request_for_envelope(envelope);
+        let mut response = self
+            .client
+            .post(self.chat_completions_url())
+            .bearer_auth(&self.api_key)
+            .json(&request)
+            .send()
+            .await?;
+        let status = response.status();
+
+        if !status.is_success() {
+            let body = response.text().await?;
+            return Err(ModelRuntimeError::ProviderHttp(format!(
+                "provider returned {status}: {body}"
+            )));
+        }
+
+        let mut buffer = String::new();
+        let mut full_text = String::new();
+        while let Some(chunk) = response.chunk().await? {
+            buffer.push_str(&String::from_utf8_lossy(&chunk));
+            drain_openai_stream_lines(&mut buffer, &mut full_text, on_token)?;
+        }
+        drain_openai_stream_lines(&mut buffer, &mut full_text, on_token)?;
+        if !buffer.trim().is_empty() {
+            let line = buffer.trim_end_matches('\r').to_owned();
+            buffer.clear();
+            handle_openai_stream_line(&line, &mut full_text, on_token)?;
+        }
+
+        if full_text.trim().is_empty() {
+            return Err(ModelRuntimeError::ProviderResponse(
+                "streaming response did not contain message content".to_owned(),
+            ));
+        }
+
+        Ok(ModelResponse::from_full_text(full_text))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -184,6 +242,62 @@ struct OpenAiModelSummary {
     id: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct OpenAiStreamChunk {
+    choices: Vec<OpenAiStreamChoice>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiStreamChoice {
+    delta: OpenAiStreamDelta,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiStreamDelta {
+    content: Option<String>,
+}
+
+fn drain_openai_stream_lines(
+    buffer: &mut String,
+    full_text: &mut String,
+    on_token: &mut (dyn FnMut(ModelToken) -> Result<(), ModelRuntimeError> + Send),
+) -> Result<(), ModelRuntimeError> {
+    while let Some(newline_index) = buffer.find('\n') {
+        let line = buffer[..newline_index].trim_end_matches('\r').to_owned();
+        buffer.drain(..=newline_index);
+        handle_openai_stream_line(&line, full_text, on_token)?;
+    }
+
+    Ok(())
+}
+
+fn handle_openai_stream_line(
+    line: &str,
+    full_text: &mut String,
+    on_token: &mut (dyn FnMut(ModelToken) -> Result<(), ModelRuntimeError> + Send),
+) -> Result<(), ModelRuntimeError> {
+    let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+        return Ok(());
+    };
+    if data.is_empty() || data == "[DONE]" {
+        return Ok(());
+    }
+
+    let decoded: OpenAiStreamChunk = serde_json::from_str(data).map_err(|error| {
+        ModelRuntimeError::ProviderResponse(format!(
+            "streaming response chunk could not be parsed: {error}"
+        ))
+    })?;
+    for choice in decoded.choices {
+        if let Some(content) = choice.delta.content.filter(|content| !content.is_empty()) {
+            full_text.push_str(&content);
+            on_token(ModelToken { text: content })?;
+        }
+    }
+
+    Ok(())
+}
+
 #[allow(dead_code)]
 fn _role_is_openai_compatible(role: PromptRole) -> &'static str {
     role.as_openai_role()
@@ -218,6 +332,28 @@ mod tests {
         assert_eq!(json["stream"], false);
         assert_eq!(json["messages"][0]["role"], "system");
         assert_eq!(json["messages"][1]["role"], "user");
+    }
+
+    #[test]
+    fn parses_openai_compatible_stream_chunks() {
+        let mut buffer = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hola \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"mundo\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_owned();
+        let mut full_text = String::new();
+        let mut tokens = Vec::new();
+        let mut on_token = |token: ModelToken| {
+            tokens.push(token.text);
+            Ok(())
+        };
+
+        drain_openai_stream_lines(&mut buffer, &mut full_text, &mut on_token)
+            .expect("stream parses");
+
+        assert_eq!(full_text, "Hola mundo");
+        assert_eq!(tokens, vec!["Hola ".to_owned(), "mundo".to_owned()]);
     }
 
     #[test]

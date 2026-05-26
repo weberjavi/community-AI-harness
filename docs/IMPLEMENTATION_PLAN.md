@@ -182,7 +182,7 @@ pub trait OutputReviewer {
 
 ## 6. Implementation phases
 
-Sequencing note: after Phase 3, implementation intentionally prioritizes Cloud BYOK before the llama.cpp runtime so the UI and mediation workflow can be tested quickly against frontier models. This does not change the product architecture: cloud providers stay optional, BYOK-only, explicit in the UI, and behind the same local mediation boundary.
+Sequencing note: after Phase 3, implementation intentionally prioritizes Cloud BYOK before the llama.cpp runtime so the UI and mediation workflow can be tested quickly against frontier models. After Phase 5, implementation should refine the output critic/rewrite behavior before taking on llama.cpp/GGUF packaging complexity. Local Ollama support is sufficient for local Phase 7 testing, but it does not replace the later full llama.cpp/GGUF local-model milestone. This does not change the product architecture: cloud providers stay optional, BYOK-only, explicit in the UI, and behind the same local mediation boundary.
 
 ### Phase 0 — Domain/design foundation
 
@@ -348,37 +348,7 @@ Exit criteria:
 - cloud mode is visibly disclosed before and during use
 - no project-owned backend or API cost is introduced
 
-### Phase 6 — llama.cpp local model runtime
-
-Duration: 2–3 weeks.
-
-Build:
-
-- llama.cpp sidecar launcher
-- local model catalog reader
-- GGUF download manager
-- checksum verification
-- license acceptance before activation
-- local `.gguf` import
-- start/stop local llama-server
-- OpenAI-compatible local provider adapter
-
-First-run options:
-
-```text
-[Add cloud API key]
-[Download starter local model]
-[Import a GGUF model]
-[Use Ollama / LM Studio later]
-```
-
-Exit criteria:
-
-- user can download a starter GGUF model
-- checksum is verified
-- model can generate a streamed response locally through the same `ModelProvider` interface
-
-### Phase 7 — Output critic and rewrite
+### Phase 6 — Output critic and rewrite
 
 Duration: 1–2 weeks.
 
@@ -402,7 +372,7 @@ Exit criteria:
 - model output can be rewritten or blocked before delivery
 - interventions are transparent to the user
 
-### Phase 8 — Pack self-tests and evals
+### Phase 7 — Pack self-tests and evals
 
 Duration: 1 week.
 
@@ -417,6 +387,36 @@ Exit criteria:
 
 - pack authors can run local self-tests
 - official packs have passing tests
+
+### Phase 8 — llama.cpp local model runtime
+
+Duration: 2–3 weeks.
+
+Build:
+
+- llama.cpp sidecar launcher
+- local model catalog reader
+- GGUF download manager
+- checksum verification
+- license acceptance before activation
+- local `.gguf` import
+- start/stop local llama-server
+- OpenAI-compatible local provider adapter
+
+First-run options:
+
+```text
+[Add cloud API key]
+[Download starter local model]
+[Import a GGUF model]
+[Use Ollama / LM Studio]
+```
+
+Exit criteria:
+
+- user can download a starter GGUF model
+- checksum is verified
+- model can generate a streamed response locally through the same `ModelProvider` interface
 
 ### Phase 9 — Packaging and open-source release
 
@@ -487,25 +487,27 @@ Exit criteria:
 - cloud chat mediation after local checks
 - metadata-only event log
 
-### v0.2 local-model beta
+### v0.2 critic/evals beta
+
+- stronger output critic/rewrite
+- model-independent pack self-tests
+- privacy leakage tests
+- values-lens regression tests
+- multiple profiles
+- optional local chat history
+
+### v0.3 local-model beta
 
 - llama.cpp sidecar
 - default GGUF model downloader
 - local `.gguf` import
 - local chat mediation through the same provider interface
-- output critic/rewrite
 - better model manager
-
-### v0.3
-
-- pack self-tests
-- multiple profiles
-- optional local chat history
-- more official packs
-- improved Spanish child-safety rules
 
 ### v0.4
 
+- more official packs
+- improved Spanish child-safety rules
 - local OpenAI-compatible proxy
 - browser extension
 - optional Pi session guardrails package

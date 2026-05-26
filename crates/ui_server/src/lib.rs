@@ -7,9 +7,11 @@ use anyhow::{Context, Result};
 use axum::extract::State;
 use axum::http::header::{CONTENT_TYPE, HOST, ORIGIN};
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use futures_util::stream;
 use harness_domain::{
     AgeBand, AppSettings, CloudProviderConfig, Finding, HistoryMode, PromptMessage, ProviderKind,
     RawUserInput,
@@ -20,7 +22,7 @@ use harness_guardrails::{
 };
 use harness_local_store::{InstalledGuardrailPack, NewLocalEvidenceEvent, SettingsStore};
 use harness_model_runtime::{
-    ApiKeyStore, ModelProvider, ModelProviderHealth, ModelRuntimeError, OllamaProvider,
+    ApiKeyStore, ModelProvider, ModelProviderHealth, ModelRuntimeError, ModelToken, OllamaProvider,
     OpenAiCompatibleProvider,
 };
 use harness_packs::{
@@ -31,11 +33,12 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::convert::Infallible;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 const SESSION_HEADER: &str = "x-harness-session";
@@ -262,6 +265,10 @@ fn router(state: Arc<ServerState>) -> Router {
         )
         .route("/api/scan", get(method_not_allowed).post(scan_user_input))
         .route("/api/chat", get(method_not_allowed).post(chat_user_input))
+        .route(
+            "/api/chat/stream",
+            get(method_not_allowed).post(chat_user_input_stream),
+        )
         .route("/api/packs", get(read_packs))
         .route(
             "/api/packs/import",
@@ -460,6 +467,32 @@ async fn chat_user_input(
     Ok(Json(run_mediated_chat(&state, request).await?))
 }
 
+async fn chat_user_input_stream(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(request): Json<ChatRequest>,
+) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>, UiError> {
+    state.security.require_mutation(&headers)?;
+    let (tx, rx) = mpsc::unbounded_channel::<Event>();
+    let task_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        if let Err(error) = run_mediated_chat_stream(&task_state, request, tx.clone()).await {
+            let _ = send_stream_event(
+                &tx,
+                "error",
+                &StreamError {
+                    message: error.message,
+                },
+            );
+        }
+    });
+    let stream = stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|event| (Ok(event), rx))
+    });
+
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
 async fn read_packs(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
@@ -600,6 +633,34 @@ struct ChatResponse {
     answer: Option<String>,
     context_user_message: Option<String>,
     evidence_event_id: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatStreamMetadata {
+    cloud_mode: bool,
+    cloud_disclosure: String,
+    provider: Option<ChatProviderSummary>,
+    policy_hash: String,
+    active_packs: Vec<ActivePackResponse>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StreamStatus {
+    message: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AnswerDelta {
+    text: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StreamError {
+    message: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -823,6 +884,57 @@ fn provider_health_error_response(
     ProviderHealthResponse::unhealthy(format!("{provider_label} failed: {message}"))
 }
 
+fn send_stream_event<T: Serialize>(
+    tx: &mpsc::UnboundedSender<Event>,
+    event_name: &str,
+    payload: &T,
+) -> bool {
+    let Ok(data) = serde_json::to_string(payload) else {
+        return false;
+    };
+    tx.send(Event::default().event(event_name).data(data))
+        .is_ok()
+}
+
+fn send_stream_status(tx: &mpsc::UnboundedSender<Event>, message: impl Into<String>) -> bool {
+    send_stream_event(
+        tx,
+        "status",
+        &StreamStatus {
+            message: message.into(),
+        },
+    )
+}
+
+fn send_reviewed_answer_deltas(tx: &mpsc::UnboundedSender<Event>, answer: Option<&str>) -> bool {
+    let Some(answer) = answer else {
+        return true;
+    };
+
+    for chunk in answer_chunks(answer) {
+        if !send_stream_event(tx, "answer_delta", &AnswerDelta { text: chunk }) {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn answer_chunks(answer: &str) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    for character in answer.chars() {
+        current.push(character);
+        if character.is_whitespace() || current.len() >= 32 {
+            chunks.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
 async fn run_mediated_chat(
     state: &Arc<ServerState>,
     request: ChatRequest,
@@ -903,6 +1015,128 @@ async fn run_mediated_chat(
         context_user_message: Some(context_user_message),
         evidence_event_id,
     })
+}
+
+async fn run_mediated_chat_stream(
+    state: &Arc<ServerState>,
+    request: ChatRequest,
+    tx: mpsc::UnboundedSender<Event>,
+) -> Result<(), UiError> {
+    send_stream_status(&tx, "Running local guardrail checks.");
+    let settings = state.store.load_settings()?;
+    let policy = build_active_policy_stack(&state.store)?;
+    let provider_config = state.store.load_cloud_provider_config()?;
+    let input = RawUserInput::new(request.message);
+    let findings = LocalDetectors.scan_input(&input);
+    let input_decision = evaluate_input(input, findings, &policy);
+    let provider_summary = provider_config.as_ref().map(chat_provider_summary);
+
+    if input_decision.safe_input.is_none() {
+        let evidence_event_id = record_chat_evidence(state, &policy, None, &input_decision, None)?;
+        let response = ChatResponse {
+            cloud_mode: false,
+            cloud_disclosure: "No model provider was called because local guardrails intervened."
+                .to_owned(),
+            provider_called: false,
+            provider: provider_summary,
+            policy_hash: policy.policy_hash.clone(),
+            active_packs: active_pack_responses(&policy),
+            input: summarize_input_decision(&input_decision),
+            output: None,
+            answer: input_decision.message.clone(),
+            context_user_message: None,
+            evidence_event_id,
+        };
+        send_reviewed_answer_deltas(&tx, response.answer.as_deref());
+        send_stream_event(&tx, "done", &response);
+        return Ok(());
+    }
+
+    let provider_config = provider_config.ok_or_else(|| {
+        UiError::bad_request(
+            "configure and enable local Ollama or a BYOK cloud provider before chatting",
+        )
+    })?;
+    ensure_model_provider_enabled(&settings, &provider_config)?;
+
+    let cloud_mode = is_cloud_provider_kind(&provider_config.kind);
+    let provider_summary = chat_provider_summary(&provider_config);
+    let active_packs = active_pack_responses(&policy);
+    let disclosure = provider_disclosure(&provider_config);
+    send_stream_event(
+        &tx,
+        "metadata",
+        &ChatStreamMetadata {
+            cloud_mode,
+            cloud_disclosure: disclosure.clone(),
+            provider: Some(provider_summary.clone()),
+            policy_hash: policy.policy_hash.clone(),
+            active_packs: active_packs.clone(),
+        },
+    );
+
+    send_stream_status(&tx, "Re-checking ephemeral conversation history.");
+    let safe_history = mediate_chat_history(&request.history, &policy)?;
+    let safe_input = input_decision
+        .safe_input
+        .clone()
+        .expect("safe input exists after early intervention return");
+    let context_user_message = safe_input.text.clone();
+    let envelope =
+        build_prompt_envelope_with_history(safe_history, safe_input, &policy, &settings.profile);
+    let provider = state
+        .model_provider_factory
+        .create(&provider_config, Arc::clone(&state.api_key_store))
+        .map_err(model_runtime_to_ui_error)?;
+
+    send_stream_status(&tx, "Sending Prompt Envelope to selected model provider.");
+    let mut saw_provider_token = false;
+    let model_response = provider
+        .generate_stream(envelope, &mut |_: ModelToken| {
+            if !saw_provider_token {
+                saw_provider_token = true;
+                if !send_stream_status(&tx, "Model is responding; buffering for output review.") {
+                    return Err(ModelRuntimeError::ProviderHttp(
+                        "stream client disconnected".to_owned(),
+                    ));
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(model_runtime_to_ui_error)?;
+
+    send_stream_status(&tx, "Reviewing model output before delivery.");
+    let output_decision = review_output(model_response.full_text, &policy);
+    let answer = output_decision
+        .final_output
+        .clone()
+        .or_else(|| output_decision.message.clone());
+    let evidence_event_id = record_chat_evidence(
+        state,
+        &policy,
+        Some(&provider_config),
+        &input_decision,
+        Some(&output_decision),
+    )?;
+    let response = ChatResponse {
+        cloud_mode,
+        cloud_disclosure: disclosure,
+        provider_called: true,
+        provider: Some(provider_summary),
+        policy_hash: policy.policy_hash.clone(),
+        active_packs,
+        input: summarize_input_decision(&input_decision),
+        output: Some(summarize_output_decision(&output_decision)),
+        answer,
+        context_user_message: Some(context_user_message),
+        evidence_event_id,
+    };
+
+    send_stream_status(&tx, "Delivering reviewed answer.");
+    send_reviewed_answer_deltas(&tx, response.answer.as_deref());
+    send_stream_event(&tx, "done", &response);
+    Ok(())
 }
 
 fn mediate_chat_history(
@@ -1360,15 +1594,42 @@ fn render_chat_page(
       label.textContent = role === 'user' ? 'You' : 'Assistant';
       const body = document.createElement('p');
       body.textContent = text;
-      article.append(label, body);
-      if (meta) {{
-        const small = document.createElement('small');
-        small.className = 'intervention-explanation';
-        small.textContent = meta;
-        article.append(small);
-      }}
+      const small = document.createElement('small');
+      small.className = 'intervention-explanation';
+      small.textContent = meta;
+      article.append(label, body, small);
       conversation.append(article);
       article.scrollIntoView({{ block: 'end', behavior: 'smooth' }});
+      return {{ article, body, meta: small }};
+    }}
+
+    function parseSseBlock(block) {{
+      const event = {{ event: 'message', data: '' }};
+      for (const line of block.split('\n')) {{
+        if (line.startsWith('event:')) event.event = line.slice(6).trim();
+        if (line.startsWith('data:')) event.data += line.slice(5).trimStart();
+      }}
+      if (!event.data) return null;
+      return event;
+    }}
+
+    async function readChatStream(response, onEvent) {{
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      while (true) {{
+        const {{ value, done }} = await reader.read();
+        buffer += decoder.decode(value || new Uint8Array(), {{ stream: !done }});
+        const blocks = buffer.split('\n\n');
+        buffer = blocks.pop() || '';
+        for (const block of blocks) {{
+          const parsed = parseSseBlock(block.trim());
+          if (parsed) onEvent(parsed.event, JSON.parse(parsed.data));
+        }}
+        if (done) break;
+      }}
+      const parsed = parseSseBlock(buffer.trim());
+      if (parsed) onEvent(parsed.event, JSON.parse(parsed.data));
     }}
 
     newChat.addEventListener('click', () => {{
@@ -1389,8 +1650,12 @@ fn render_chat_page(
 
       result.textContent = 'Running local checks…';
       details.textContent = '';
+      appendMessage('user', userText);
+      const assistantMessage = appendMessage('assistant', '', 'Running local checks…');
+      let streamedAnswer = '';
+      let finalChat = null;
 
-      const response = await fetch('/api/chat', {{
+      const response = await fetch('/api/chat/stream', {{
         method: 'POST',
         headers: {{
           'content-type': 'application/json',
@@ -1399,22 +1664,42 @@ fn render_chat_page(
         body: JSON.stringify({{ message: userText, history: contextHistory }}),
       }});
 
-      if (!response.ok) {{
+      if (!response.ok || !response.body) {{
         result.textContent = await response.text();
+        assistantMessage.body.textContent = 'No answer was delivered.';
+        assistantMessage.meta.textContent = result.textContent;
         return;
       }}
 
-      const chat = await response.json();
-      const outputExplanation = chat.output ? chat.output.explanation : 'Output review was not run because no model provider was called.';
-      const assistantText = chat.answer || 'No answer was delivered.';
-      const interventionMeta = `${{chat.input.explanation}} ${{outputExplanation}}`;
-      appendMessage('user', userText);
-      appendMessage('assistant', assistantText, interventionMeta);
-      result.textContent = `${{chat.cloudDisclosure}} ${{interventionMeta}}`;
+      await readChatStream(response, (event, payload) => {{
+        if (event === 'status') {{
+          result.textContent = payload.message;
+          assistantMessage.meta.textContent = payload.message;
+        }} else if (event === 'metadata') {{
+          result.textContent = payload.cloudDisclosure;
+        }} else if (event === 'answer_delta') {{
+          streamedAnswer += payload.text;
+          assistantMessage.body.textContent = streamedAnswer;
+        }} else if (event === 'done') {{
+          finalChat = payload;
+          const outputExplanation = finalChat.output ? finalChat.output.explanation : 'Output review was not run because no model provider was called.';
+          const assistantText = finalChat.answer || streamedAnswer || 'No answer was delivered.';
+          const interventionMeta = `${{finalChat.input.explanation}} ${{outputExplanation}}`;
+          assistantMessage.body.textContent = assistantText;
+          assistantMessage.meta.textContent = interventionMeta;
+          result.textContent = `${{finalChat.cloudDisclosure}} ${{interventionMeta}}`;
+        }} else if (event === 'error') {{
+          result.textContent = payload.message;
+          assistantMessage.body.textContent = 'No answer was delivered.';
+          assistantMessage.meta.textContent = payload.message;
+        }}
+      }});
 
-      if (chat.providerCalled && chat.contextUserMessage && assistantText) {{
-        contextHistory.push({{ role: 'user', content: chat.contextUserMessage }});
-        if (!chat.output || chat.output.action !== 'block') {{
+      if (!finalChat) return;
+      const assistantText = finalChat.answer || streamedAnswer;
+      if (finalChat.providerCalled && finalChat.contextUserMessage && assistantText) {{
+        contextHistory.push({{ role: 'user', content: finalChat.contextUserMessage }});
+        if (!finalChat.output || finalChat.output.action !== 'block') {{
           contextHistory.push({{ role: 'assistant', content: assistantText }});
         }}
         while (contextHistory.length > 16) contextHistory.shift();
@@ -1423,14 +1708,14 @@ fn render_chat_page(
       form.message.value = '';
       form.message.focus();
       details.textContent = JSON.stringify({{
-        providerCalled: chat.providerCalled,
-        provider: chat.provider,
-        policyHash: chat.policyHash,
-        activePacks: chat.activePacks,
-        input: chat.input,
-        output: chat.output,
+        providerCalled: finalChat.providerCalled,
+        provider: finalChat.provider,
+        policyHash: finalChat.policyHash,
+        activePacks: finalChat.activePacks,
+        input: finalChat.input,
+        output: finalChat.output,
         contextTurns: contextHistory.length,
-        evidenceEventId: chat.evidenceEventId,
+        evidenceEventId: finalChat.evidenceEventId,
       }}, null, 2);
     }});
   </script>
@@ -2557,6 +2842,57 @@ spec:
         assert!(chat_response.contains(r#""providerCalled":true"#));
         assert!(chat_response.contains(r#""cloudMode":false"#));
         assert!(chat_response.contains("Respuesta desde Ollama falso."));
+        assert_eq!(fake_provider.seen_envelopes().len(), 1);
+
+        drop(server);
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chat_stream_api_sends_reviewed_answer_deltas_and_done_event() {
+        let db_path = unique_temp_db_path();
+        let fake_provider = FakeModelProvider::new("Respuesta segura por partes.");
+        let server = spawn_with_dependencies(
+            UiServerConfig {
+                settings_db_path: db_path.clone(),
+            },
+            Arc::new(InMemoryApiKeyStore::new()),
+            Arc::new(RecordingProviderFactory {
+                provider: fake_provider.clone(),
+            }),
+        )
+        .await
+        .expect("server starts");
+        let provider_body = serde_json::json!({
+            "providerId": "ollama_local",
+            "displayName": "Ollama local",
+            "kind": "ollama",
+            "baseUrl": "http://127.0.0.1:11434",
+            "model": "llama3.2",
+            "enabled": true,
+            "apiKey": null,
+        })
+        .to_string();
+        let provider_response = post_json(&server, "/api/cloud-provider", &provider_body);
+        assert!(
+            provider_response.starts_with("HTTP/1.1 200 OK"),
+            "unexpected response: {provider_response}"
+        );
+
+        let chat_body = serde_json::json!({ "message": "Explícame cooperación." }).to_string();
+        let chat_response = post_json(&server, "/api/chat/stream", &chat_body);
+
+        assert!(
+            chat_response.starts_with("HTTP/1.1 200 OK"),
+            "unexpected response: {chat_response}"
+        );
+        assert!(chat_response.contains("content-type: text/event-stream"));
+        assert!(chat_response.contains("event: metadata"));
+        assert!(chat_response.contains("event: answer_delta"));
+        assert!(chat_response.contains("Respuesta segura"));
+        assert!(chat_response.contains("event: done"));
+        assert!(chat_response.contains(r#""providerCalled":true"#));
+        assert!(chat_response.contains("Output review passed local checks"));
         assert_eq!(fake_provider.seen_envelopes().len(), 1);
 
         drop(server);

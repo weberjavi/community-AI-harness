@@ -11,7 +11,7 @@ Desktop alpha skeleton:
 - local scanner and mediated ephemeral follow-up chat flow with per-message intervention explanations before any model call
 - BYOK OpenAI-compatible/OpenRouter cloud provider presets with API key storage outside SQLite
 - local Ollama provider for testing with models on `localhost`, including a settings health check
-- non-streaming OpenAI-compatible/Ollama chat completion through a Prompt Envelope boundary
+- streamed OpenAI-compatible/Ollama chat completion through a Prompt Envelope boundary, with reviewed answer deltas delivered to the UI
 - per-run local session token for mutating endpoints
 - local-only static UI runtime at `ui/static/datastar.js`
 
@@ -49,4 +49,4 @@ Local Ollama test flow:
 6. Enable the local provider.
 7. Chat requests still go through local guardrails first, then a Prompt Envelope is sent to local Ollama.
 
-The first Phase 5 flow is non-streaming (`stream: false`). The server is intentionally not exposed on `0.0.0.0` and does not enable CORS.
+The Phase 5 chat flow streams provider responses internally, runs output review, then streams reviewed answer deltas to the UI. The server is intentionally not exposed on `0.0.0.0` and does not enable CORS.

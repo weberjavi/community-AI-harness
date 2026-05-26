@@ -37,6 +37,18 @@ pub trait ModelProvider: Send + Sync {
     }
 
     async fn generate(&self, envelope: PromptEnvelope) -> Result<ModelResponse, ModelRuntimeError>;
+
+    async fn generate_stream(
+        &self,
+        envelope: PromptEnvelope,
+        on_token: &mut (dyn FnMut(ModelToken) -> Result<(), ModelRuntimeError> + Send),
+    ) -> Result<ModelResponse, ModelRuntimeError> {
+        let response = self.generate(envelope).await?;
+        for token in response.tokens.clone() {
+            on_token(token)?;
+        }
+        Ok(response)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

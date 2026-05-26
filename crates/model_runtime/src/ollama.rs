@@ -1,4 +1,4 @@
-use crate::{ModelProvider, ModelProviderHealth, ModelResponse, ModelRuntimeError};
+use crate::{ModelProvider, ModelProviderHealth, ModelResponse, ModelRuntimeError, ModelToken};
 use async_trait::async_trait;
 use harness_domain::{CloudProviderConfig, PromptEnvelope, ProviderKind};
 use reqwest::Client;
@@ -82,9 +82,21 @@ impl OllamaProvider {
     }
 
     fn request_for_envelope(&self, envelope: PromptEnvelope) -> OllamaChatRequest {
+        self.request_for_envelope_with_stream(envelope, false)
+    }
+
+    fn stream_request_for_envelope(&self, envelope: PromptEnvelope) -> OllamaChatRequest {
+        self.request_for_envelope_with_stream(envelope, true)
+    }
+
+    fn request_for_envelope_with_stream(
+        &self,
+        envelope: PromptEnvelope,
+        stream: bool,
+    ) -> OllamaChatRequest {
         OllamaChatRequest {
             model: self.model.clone(),
-            stream: false,
+            stream,
             messages: envelope
                 .messages
                 .into_iter()
@@ -175,6 +187,55 @@ impl ModelProvider for OllamaProvider {
 
         Ok(ModelResponse::from_full_text(decoded.message.content))
     }
+
+    async fn generate_stream(
+        &self,
+        envelope: PromptEnvelope,
+        on_token: &mut (dyn FnMut(ModelToken) -> Result<(), ModelRuntimeError> + Send),
+    ) -> Result<ModelResponse, ModelRuntimeError> {
+        let request = self.stream_request_for_envelope(envelope);
+        let mut response = self
+            .client
+            .post(self.chat_url())
+            .json(&request)
+            .send()
+            .await
+            .map_err(|error| self.request_error(error))?;
+        let status = response.status();
+
+        if !status.is_success() {
+            let body = response
+                .text()
+                .await
+                .map_err(|error| self.request_error(error))?;
+            return Err(self.unsuccessful_chat_error(status, &body));
+        }
+
+        let mut buffer = String::new();
+        let mut full_text = String::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| self.request_error(error))?
+        {
+            buffer.push_str(&String::from_utf8_lossy(&chunk));
+            drain_ollama_stream_lines(&mut buffer, &mut full_text, on_token)?;
+        }
+        drain_ollama_stream_lines(&mut buffer, &mut full_text, on_token)?;
+        if !buffer.trim().is_empty() {
+            let line = buffer.trim_end_matches('\r').to_owned();
+            buffer.clear();
+            handle_ollama_stream_line(&line, &mut full_text, on_token)?;
+        }
+
+        if full_text.trim().is_empty() {
+            return Err(ModelRuntimeError::ProviderResponse(
+                "Ollama streaming response did not contain message content".to_owned(),
+            ));
+        }
+
+        Ok(ModelResponse::from_full_text(full_text))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -196,6 +257,13 @@ struct OllamaChatResponse {
 }
 
 #[derive(Debug, Deserialize)]
+struct OllamaChatStreamResponse {
+    message: Option<OllamaMessage>,
+    #[allow(dead_code)]
+    done: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
 struct OllamaTagsResponse {
     models: Vec<OllamaModelSummary>,
 }
@@ -209,6 +277,47 @@ fn ollama_model_matches(available: &str, requested: &str) -> bool {
     available == requested
         || available.strip_suffix(":latest") == Some(requested)
         || requested.strip_suffix(":latest") == Some(available)
+}
+
+fn drain_ollama_stream_lines(
+    buffer: &mut String,
+    full_text: &mut String,
+    on_token: &mut (dyn FnMut(ModelToken) -> Result<(), ModelRuntimeError> + Send),
+) -> Result<(), ModelRuntimeError> {
+    while let Some(newline_index) = buffer.find('\n') {
+        let line = buffer[..newline_index].trim_end_matches('\r').to_owned();
+        buffer.drain(..=newline_index);
+        handle_ollama_stream_line(&line, full_text, on_token)?;
+    }
+
+    Ok(())
+}
+
+fn handle_ollama_stream_line(
+    line: &str,
+    full_text: &mut String,
+    on_token: &mut (dyn FnMut(ModelToken) -> Result<(), ModelRuntimeError> + Send),
+) -> Result<(), ModelRuntimeError> {
+    let line = line.trim();
+    if line.is_empty() {
+        return Ok(());
+    }
+
+    let decoded: OllamaChatStreamResponse = serde_json::from_str(line).map_err(|error| {
+        ModelRuntimeError::ProviderResponse(format!(
+            "Ollama streaming response chunk could not be parsed: {error}"
+        ))
+    })?;
+    if let Some(content) = decoded
+        .message
+        .map(|message| message.content)
+        .filter(|content| !content.is_empty())
+    {
+        full_text.push_str(&content);
+        on_token(ModelToken { text: content })?;
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -245,6 +354,28 @@ mod tests {
         assert_eq!(json["stream"], false);
         assert_eq!(json["messages"][0]["role"], "system");
         assert_eq!(json["messages"][1]["role"], "user");
+    }
+
+    #[test]
+    fn parses_ollama_stream_chunks() {
+        let mut buffer = concat!(
+            "{\"message\":{\"role\":\"assistant\",\"content\":\"Hola \"},\"done\":false}\n",
+            "{\"message\":{\"role\":\"assistant\",\"content\":\"mundo\"},\"done\":false}\n",
+            "{\"done\":true}\n"
+        )
+        .to_owned();
+        let mut full_text = String::new();
+        let mut tokens = Vec::new();
+        let mut on_token = |token: ModelToken| {
+            tokens.push(token.text);
+            Ok(())
+        };
+
+        drain_ollama_stream_lines(&mut buffer, &mut full_text, &mut on_token)
+            .expect("stream parses");
+
+        assert_eq!(full_text, "Hola mundo");
+        assert_eq!(tokens, vec!["Hola ".to_owned(), "mundo".to_owned()]);
     }
 
     #[tokio::test]
