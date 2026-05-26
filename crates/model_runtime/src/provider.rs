@@ -3,9 +3,38 @@ use async_trait::async_trait;
 use harness_domain::PromptEnvelope;
 use std::sync::{Arc, Mutex};
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModelProviderHealth {
+    pub healthy: bool,
+    pub message: String,
+}
+
+impl ModelProviderHealth {
+    pub fn healthy(message: impl Into<String>) -> Self {
+        Self {
+            healthy: true,
+            message: message.into(),
+        }
+    }
+
+    pub fn unhealthy(message: impl Into<String>) -> Self {
+        Self {
+            healthy: false,
+            message: message.into(),
+        }
+    }
+}
+
 #[async_trait]
 pub trait ModelProvider: Send + Sync {
     fn provider_id(&self) -> &str;
+
+    async fn health_check(&self) -> Result<ModelProviderHealth, ModelRuntimeError> {
+        Ok(ModelProviderHealth::healthy(format!(
+            "provider `{}` is configured",
+            self.provider_id()
+        )))
+    }
 
     async fn generate(&self, envelope: PromptEnvelope) -> Result<ModelResponse, ModelRuntimeError>;
 }

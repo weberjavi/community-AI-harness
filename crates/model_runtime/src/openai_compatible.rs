@@ -1,4 +1,4 @@
-use crate::{ApiKeyStore, ModelProvider, ModelResponse, ModelRuntimeError};
+use crate::{ApiKeyStore, ModelProvider, ModelProviderHealth, ModelResponse, ModelRuntimeError};
 use async_trait::async_trait;
 use harness_domain::{CloudProviderConfig, PromptEnvelope, PromptRole};
 use reqwest::Client;
@@ -41,6 +41,10 @@ impl OpenAiCompatibleProvider {
         format!("{}/chat/completions", self.base_url)
     }
 
+    fn models_url(&self) -> String {
+        format!("{}/models", self.base_url)
+    }
+
     fn request_for_envelope(&self, envelope: PromptEnvelope) -> OpenAiChatRequest {
         OpenAiChatRequest {
             model: self.model.clone(),
@@ -61,6 +65,51 @@ impl OpenAiCompatibleProvider {
 impl ModelProvider for OpenAiCompatibleProvider {
     fn provider_id(&self) -> &str {
         &self.provider_id
+    }
+
+    async fn health_check(&self) -> Result<ModelProviderHealth, ModelRuntimeError> {
+        let response = self
+            .client
+            .get(self.models_url())
+            .bearer_auth(&self.api_key)
+            .send()
+            .await?;
+        let status = response.status();
+        let body = response.text().await?;
+
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Ok(ModelProviderHealth::unhealthy(
+                "Provider rejected the API key. Check the BYOK credential.",
+            ));
+        }
+
+        if !status.is_success() {
+            return Ok(ModelProviderHealth::unhealthy(format!(
+                "Provider is reachable but returned {status} from `/models`. Check the base URL and provider preset."
+            )));
+        }
+
+        let Ok(decoded) = serde_json::from_str::<OpenAiModelsResponse>(&body) else {
+            return Ok(ModelProviderHealth::healthy(
+                "Provider is reachable, but its model-list response was not OpenAI-compatible. Try chat if this provider does not support `/models`.",
+            ));
+        };
+
+        if decoded.data.iter().any(|model| model.id == self.model) {
+            Ok(ModelProviderHealth::healthy(format!(
+                "Provider is reachable and model `{}` is available.",
+                self.model
+            )))
+        } else if decoded.data.is_empty() {
+            Ok(ModelProviderHealth::healthy(
+                "Provider is reachable, but the model list was empty. Verify the model name before chatting.",
+            ))
+        } else {
+            Ok(ModelProviderHealth::unhealthy(format!(
+                "Provider is reachable, but model `{}` was not listed. Check the model name.",
+                self.model
+            )))
+        }
     }
 
     async fn generate(&self, envelope: PromptEnvelope) -> Result<ModelResponse, ModelRuntimeError> {
@@ -123,6 +172,16 @@ struct OpenAiChoice {
 #[derive(Debug, Deserialize)]
 struct OpenAiChoiceMessage {
     content: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiModelsResponse {
+    data: Vec<OpenAiModelSummary>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiModelSummary {
+    id: String,
 }
 
 #[allow(dead_code)]

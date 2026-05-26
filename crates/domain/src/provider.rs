@@ -53,6 +53,17 @@ impl CloudProviderConfig {
         }
     }
 
+    pub fn openrouter_default() -> Self {
+        Self {
+            provider_id: "openrouter".to_owned(),
+            display_name: "OpenRouter".to_owned(),
+            kind: ProviderKind::OpenRouter,
+            base_url: "https://openrouter.ai/api/v1".to_owned(),
+            model: "openai/gpt-4o-mini".to_owned(),
+            enabled: false,
+        }
+    }
+
     pub fn ollama_local_default() -> Self {
         Self {
             provider_id: "ollama_local".to_owned(),
@@ -72,7 +83,7 @@ impl CloudProviderConfig {
             return Err(CloudProviderConfigError::MissingDisplayName);
         }
         match self.kind {
-            ProviderKind::OpenAiCompatible => {
+            ProviderKind::OpenAiCompatible | ProviderKind::OpenRouter => {
                 if self.model.trim().is_empty() {
                     return Err(CloudProviderConfigError::MissingModel);
                 }
@@ -116,7 +127,7 @@ impl fmt::Display for CloudProviderConfigError {
             Self::MissingModel => write!(f, "provider model is required"),
             Self::UnsupportedCloudKind => write!(
                 f,
-                "only OpenAI-compatible and local Ollama providers are supported first"
+                "only OpenAI-compatible, OpenRouter, and local Ollama providers are supported first"
             ),
             Self::InvalidBaseUrl => write!(
                 f,
@@ -153,5 +164,14 @@ mod tests {
             config.validate(),
             Err(CloudProviderConfigError::MissingModel)
         );
+    }
+
+    #[test]
+    fn openrouter_provider_uses_openai_compatible_https_endpoint() {
+        let config = CloudProviderConfig::openrouter_default();
+
+        assert_eq!(config.kind, ProviderKind::OpenRouter);
+        assert_eq!(config.base_url, "https://openrouter.ai/api/v1");
+        assert!(config.validate().is_ok());
     }
 }

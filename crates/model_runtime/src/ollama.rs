@@ -1,4 +1,4 @@
-use crate::{ModelProvider, ModelResponse, ModelRuntimeError};
+use crate::{ModelProvider, ModelProviderHealth, ModelResponse, ModelRuntimeError};
 use async_trait::async_trait;
 use harness_domain::{CloudProviderConfig, PromptEnvelope, ProviderKind};
 use reqwest::Client;
@@ -36,6 +36,51 @@ impl OllamaProvider {
         format!("{}/api/chat", self.base_url)
     }
 
+    fn tags_url(&self) -> String {
+        format!("{}/api/tags", self.base_url)
+    }
+
+    fn request_error(&self, error: reqwest::Error) -> ModelRuntimeError {
+        if error.is_connect() {
+            return ModelRuntimeError::ProviderHttp(format!(
+                "Could not reach local Ollama at {}. Start Ollama with `ollama serve` and verify the base URL.",
+                self.base_url
+            ));
+        }
+
+        if error.is_timeout() {
+            return ModelRuntimeError::ProviderHttp(format!(
+                "Timed out contacting local Ollama at {}. Check that Ollama is running and responsive.",
+                self.base_url
+            ));
+        }
+
+        ModelRuntimeError::ProviderHttp(format!(
+            "Ollama request to {} failed: {error}",
+            self.base_url
+        ))
+    }
+
+    fn unsuccessful_chat_error(
+        &self,
+        status: reqwest::StatusCode,
+        body: &str,
+    ) -> ModelRuntimeError {
+        let body = body.trim();
+        let lower = body.to_ascii_lowercase();
+        if lower.contains("model") && lower.contains("not found") {
+            return ModelRuntimeError::ProviderHttp(format!(
+                "Ollama model `{}` is not available at {}. Run `ollama pull {}` and try again.",
+                self.model, self.base_url, self.model
+            ));
+        }
+
+        ModelRuntimeError::ProviderHttp(format!(
+            "Ollama at {} returned {status}: {body}",
+            self.base_url
+        ))
+    }
+
     fn request_for_envelope(&self, envelope: PromptEnvelope) -> OllamaChatRequest {
         OllamaChatRequest {
             model: self.model.clone(),
@@ -58,6 +103,49 @@ impl ModelProvider for OllamaProvider {
         &self.provider_id
     }
 
+    async fn health_check(&self) -> Result<ModelProviderHealth, ModelRuntimeError> {
+        let response = self
+            .client
+            .get(self.tags_url())
+            .send()
+            .await
+            .map_err(|error| self.request_error(error))?;
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .map_err(|error| self.request_error(error))?;
+
+        if !status.is_success() {
+            return Ok(ModelProviderHealth::unhealthy(format!(
+                "Ollama is reachable at {}, but `/api/tags` returned {status}.",
+                self.base_url
+            )));
+        }
+
+        let decoded: OllamaTagsResponse = serde_json::from_str(&body).map_err(|error| {
+            ModelRuntimeError::ProviderResponse(format!(
+                "Ollama `/api/tags` response could not be parsed: {error}"
+            ))
+        })?;
+
+        if decoded
+            .models
+            .iter()
+            .any(|model| ollama_model_matches(&model.name, &self.model))
+        {
+            Ok(ModelProviderHealth::healthy(format!(
+                "Ollama is reachable at {} and model `{}` is available.",
+                self.base_url, self.model
+            )))
+        } else {
+            Ok(ModelProviderHealth::unhealthy(format!(
+                "Ollama is reachable at {}, but model `{}` is not installed. Run `ollama pull {}`.",
+                self.base_url, self.model, self.model
+            )))
+        }
+    }
+
     async fn generate(&self, envelope: PromptEnvelope) -> Result<ModelResponse, ModelRuntimeError> {
         let request = self.request_for_envelope(envelope);
         let response = self
@@ -65,14 +153,16 @@ impl ModelProvider for OllamaProvider {
             .post(self.chat_url())
             .json(&request)
             .send()
-            .await?;
+            .await
+            .map_err(|error| self.request_error(error))?;
         let status = response.status();
-        let body = response.text().await?;
+        let body = response
+            .text()
+            .await
+            .map_err(|error| self.request_error(error))?;
 
         if !status.is_success() {
-            return Err(ModelRuntimeError::ProviderHttp(format!(
-                "Ollama returned {status}: {body}"
-            )));
+            return Err(self.unsuccessful_chat_error(status, &body));
         }
 
         let decoded: OllamaChatResponse = serde_json::from_str(&body)
@@ -105,10 +195,29 @@ struct OllamaChatResponse {
     message: OllamaMessage,
 }
 
+#[derive(Debug, Deserialize)]
+struct OllamaTagsResponse {
+    models: Vec<OllamaModelSummary>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaModelSummary {
+    name: String,
+}
+
+fn ollama_model_matches(available: &str, requested: &str) -> bool {
+    available == requested
+        || available.strip_suffix(":latest") == Some(requested)
+        || requested.strip_suffix(":latest") == Some(available)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use harness_domain::{PromptMessage, ProviderKind};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
 
     #[test]
     fn builds_ollama_chat_request_from_prompt_envelope() {
@@ -138,6 +247,31 @@ mod tests {
         assert_eq!(json["messages"][1]["role"], "user");
     }
 
+    #[tokio::test]
+    async fn health_check_accepts_latest_tag_for_requested_model() {
+        let base_url =
+            spawn_one_response_server("200 OK", r#"{"models":[{"name":"llama3.2:latest"}]}"#);
+        let provider = ollama_provider(&base_url, "llama3.2");
+
+        let health = provider.health_check().await.expect("health check runs");
+
+        assert!(health.healthy, "unexpected health: {health:?}");
+        assert!(health.message.contains("model `llama3.2` is available"));
+    }
+
+    #[tokio::test]
+    async fn health_check_explains_missing_ollama_model() {
+        let base_url =
+            spawn_one_response_server("200 OK", r#"{"models":[{"name":"mistral:latest"}]}"#);
+        let provider = ollama_provider(&base_url, "llama3.2");
+
+        let health = provider.health_check().await.expect("health check runs");
+
+        assert!(!health.healthy, "unexpected health: {health:?}");
+        assert!(health.message.contains("model `llama3.2` is not installed"));
+        assert!(health.message.contains("ollama pull llama3.2"));
+    }
+
     #[test]
     fn refuses_non_local_ollama_base_url() {
         let error = OllamaProvider::from_config(&CloudProviderConfig {
@@ -151,5 +285,38 @@ mod tests {
         .expect_err("remote Ollama endpoint rejected");
 
         assert!(matches!(error, ModelRuntimeError::InvalidProviderConfig(_)));
+    }
+
+    fn ollama_provider(base_url: &str, model: &str) -> OllamaProvider {
+        OllamaProvider::from_config(&CloudProviderConfig {
+            provider_id: "ollama_local".to_owned(),
+            display_name: "Ollama local".to_owned(),
+            kind: ProviderKind::Ollama,
+            base_url: base_url.to_owned(),
+            model: model.to_owned(),
+            enabled: true,
+        })
+        .expect("provider builds")
+    }
+
+    fn spawn_one_response_server(status: &str, body: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds test server");
+        let addr = listener.local_addr().expect("test server addr");
+        let body = body.to_owned();
+        let response = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}",
+            length = body.len(),
+        );
+
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepts one request");
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request);
+            stream
+                .write_all(response.as_bytes())
+                .expect("writes response");
+        });
+
+        format!("http://{addr}")
     }
 }

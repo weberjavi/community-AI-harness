@@ -16,11 +16,12 @@ use harness_domain::{
 };
 use harness_guardrails::{
     build_prompt_envelope_with_history, evaluate_input, review_output, InputDecision,
-    LocalDetectors, OutputDecision,
+    LocalDetectors, MatchedRule, OutputDecision,
 };
 use harness_local_store::{InstalledGuardrailPack, NewLocalEvidenceEvent, SettingsStore};
 use harness_model_runtime::{
-    ApiKeyStore, ModelProvider, ModelRuntimeError, OllamaProvider, OpenAiCompatibleProvider,
+    ApiKeyStore, ModelProvider, ModelProviderHealth, ModelRuntimeError, OllamaProvider,
+    OpenAiCompatibleProvider,
 };
 use harness_packs::{
     compose_policy_stack, import_pack_yaml, load_official_packs, ActivePolicyStack, GuardrailPack,
@@ -102,9 +103,9 @@ impl ModelProviderFactory for DefaultModelProviderFactory {
         key_store: Arc<dyn ApiKeyStore>,
     ) -> Result<Box<dyn ModelProvider>, ModelRuntimeError> {
         match config.kind {
-            ProviderKind::OpenAiCompatible => Ok(Box::new(OpenAiCompatibleProvider::from_config(
-                config, key_store,
-            )?)),
+            ProviderKind::OpenAiCompatible | ProviderKind::OpenRouter => Ok(Box::new(
+                OpenAiCompatibleProvider::from_config(config, key_store)?,
+            )),
             ProviderKind::Ollama => Ok(Box::new(OllamaProvider::from_config(config)?)),
             _ => Err(ModelRuntimeError::InvalidProviderConfig(format!(
                 "provider kind {:?} is not supported by the UI server",
@@ -255,6 +256,10 @@ fn router(state: Arc<ServerState>) -> Router {
             "/api/cloud-provider",
             get(read_cloud_provider).post(save_cloud_provider),
         )
+        .route(
+            "/api/provider-health",
+            get(method_not_allowed).post(check_provider_health),
+        )
         .route("/api/scan", get(method_not_allowed).post(scan_user_input))
         .route("/api/chat", get(method_not_allowed).post(chat_user_input))
         .route("/api/packs", get(read_packs))
@@ -397,6 +402,42 @@ async fn save_cloud_provider(
     Ok(Json(build_cloud_provider_response(&state)?))
 }
 
+async fn check_provider_health(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(request): Json<CloudProviderRequest>,
+) -> Result<Json<ProviderHealthResponse>, UiError> {
+    state.security.require_mutation(&headers)?;
+
+    let api_key = request.api_key.clone();
+    let config = CloudProviderConfig {
+        provider_id: request.provider_id,
+        display_name: request.display_name,
+        kind: request.kind,
+        base_url: request.base_url,
+        model: request.model,
+        enabled: request.enabled,
+    };
+    config
+        .validate()
+        .map_err(|error| UiError::bad_request(error.to_string()))?;
+    let key_store = key_store_for_provider_check(&state, &config, api_key.as_deref())?;
+    let provider = match state.model_provider_factory.create(&config, key_store) {
+        Ok(provider) => provider,
+        Err(error) => return provider_creation_error_to_health_response(error).map(Json),
+    };
+
+    let health = provider
+        .health_check()
+        .await
+        .map_err(|error| provider_health_error_response(&config, error));
+
+    Ok(Json(match health {
+        Ok(health) => health.into(),
+        Err(response) => response,
+    }))
+}
+
 async fn scan_user_input(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
@@ -494,6 +535,31 @@ struct CloudProviderResponse {
     has_api_key: bool,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProviderHealthResponse {
+    healthy: bool,
+    message: String,
+}
+
+impl ProviderHealthResponse {
+    fn unhealthy(message: impl Into<String>) -> Self {
+        Self {
+            healthy: false,
+            message: message.into(),
+        }
+    }
+}
+
+impl From<ModelProviderHealth> for ProviderHealthResponse {
+    fn from(health: ModelProviderHealth) -> Self {
+        Self {
+            healthy: health.healthy,
+            message: health.message,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct ScanRequest {
     message: String,
@@ -560,9 +626,10 @@ struct ActivePackResponse {
 struct ChatDecisionSummary {
     action: InterventionAction,
     finding_categories: Vec<String>,
-    matched_rules: Vec<harness_guardrails::MatchedRule>,
+    matched_rules: Vec<MatchedRule>,
     message: Option<String>,
     redacted_categories: Vec<String>,
+    explanation: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -626,6 +693,13 @@ impl UiError {
     fn internal(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: message.into(),
+        }
+    }
+
+    fn bad_gateway(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_GATEWAY,
             message: message.into(),
         }
     }
@@ -694,6 +768,59 @@ fn build_cloud_provider_response(state: &ServerState) -> Result<CloudProviderRes
         config,
         has_api_key,
     })
+}
+
+fn key_store_for_provider_check(
+    state: &ServerState,
+    config: &CloudProviderConfig,
+    api_key: Option<&str>,
+) -> Result<Arc<dyn ApiKeyStore>, UiError> {
+    if let Some(api_key) = api_key.map(str::trim).filter(|key| !key.is_empty()) {
+        let key_store = harness_model_runtime::InMemoryApiKeyStore::new();
+        key_store
+            .save_api_key(&config.provider_id, api_key)
+            .map_err(|error| UiError::internal(error.to_string()))?;
+        Ok(Arc::new(key_store))
+    } else {
+        Ok(Arc::clone(&state.api_key_store))
+    }
+}
+
+fn provider_creation_error_to_health_response(
+    error: ModelRuntimeError,
+) -> Result<ProviderHealthResponse, UiError> {
+    match error {
+        ModelRuntimeError::InvalidProviderConfig(message) => Err(UiError::bad_request(format!(
+            "invalid provider config: {message}"
+        ))),
+        ModelRuntimeError::CredentialStore(message) => Err(UiError::internal(format!(
+            "credential store error: {message}"
+        ))),
+        ModelRuntimeError::MissingApiKey { provider_id } => Ok(ProviderHealthResponse::unhealthy(
+            format!("missing API key for provider `{provider_id}`"),
+        )),
+        ModelRuntimeError::ProviderHttp(message) | ModelRuntimeError::ProviderResponse(message) => {
+            Ok(ProviderHealthResponse::unhealthy(message))
+        }
+    }
+}
+
+fn provider_health_error_response(
+    config: &CloudProviderConfig,
+    error: ModelRuntimeError,
+) -> ProviderHealthResponse {
+    let provider_label = if matches!(config.kind, ProviderKind::Ollama) {
+        "Ollama health check"
+    } else {
+        "Provider health check"
+    };
+    let message = match error {
+        ModelRuntimeError::ProviderHttp(message) | ModelRuntimeError::ProviderResponse(message) => {
+            message
+        }
+        other => other.to_string(),
+    };
+    ProviderHealthResponse::unhealthy(format!("{provider_label} failed: {message}"))
 }
 
 async fn run_mediated_chat(
@@ -858,9 +985,10 @@ fn model_runtime_to_ui_error(error: ModelRuntimeError) -> UiError {
         ModelRuntimeError::MissingApiKey { .. } | ModelRuntimeError::InvalidProviderConfig(_) => {
             UiError::bad_request(error.to_string())
         }
-        ModelRuntimeError::CredentialStore(_)
-        | ModelRuntimeError::ProviderHttp(_)
-        | ModelRuntimeError::ProviderResponse(_) => UiError::internal(error.to_string()),
+        ModelRuntimeError::CredentialStore(_) => UiError::internal(error.to_string()),
+        ModelRuntimeError::ProviderHttp(message) | ModelRuntimeError::ProviderResponse(message) => {
+            UiError::bad_gateway(message)
+        }
     }
 }
 
@@ -919,22 +1047,40 @@ fn combined_finding_categories(
 }
 
 fn summarize_input_decision(decision: &InputDecision) -> ChatDecisionSummary {
+    let finding_categories = finding_categories(&decision.findings);
     ChatDecisionSummary {
         action: decision.action,
-        finding_categories: finding_categories(&decision.findings),
+        finding_categories: finding_categories.clone(),
         matched_rules: decision.matched_rules.clone(),
         message: decision.message.clone(),
         redacted_categories: decision.redacted_categories.clone(),
+        explanation: explain_decision(
+            "Input",
+            decision.action,
+            &finding_categories,
+            &decision.redacted_categories,
+            &decision.matched_rules,
+            decision.message.as_deref(),
+        ),
     }
 }
 
 fn summarize_output_decision(decision: &OutputDecision) -> ChatDecisionSummary {
+    let finding_categories = finding_categories(&decision.findings);
     ChatDecisionSummary {
         action: decision.action,
-        finding_categories: finding_categories(&decision.findings),
+        finding_categories: finding_categories.clone(),
         matched_rules: decision.matched_rules.clone(),
         message: decision.message.clone(),
         redacted_categories: decision.redacted_categories.clone(),
+        explanation: explain_decision(
+            "Output review",
+            decision.action,
+            &finding_categories,
+            &decision.redacted_categories,
+            &decision.matched_rules,
+            decision.message.as_deref(),
+        ),
     }
 }
 
@@ -944,6 +1090,73 @@ fn finding_categories(findings: &[Finding]) -> Vec<String> {
         .map(|finding| finding.category.clone())
         .collect::<BTreeSet<_>>()
         .into_iter()
+        .collect()
+}
+
+fn explain_decision(
+    surface: &str,
+    action: InterventionAction,
+    finding_categories: &[String],
+    redacted_categories: &[String],
+    matched_rules: &[MatchedRule],
+    message: Option<&str>,
+) -> String {
+    let finding_text = list_or_none(finding_categories);
+    let rule_text = matched_rule_labels(matched_rules);
+    let rule_sentence = if rule_text.is_empty() {
+        String::new()
+    } else {
+        format!(" Matched rules: {}.", rule_text.join(", "))
+    };
+    let message_sentence = message
+        .filter(|message| !message.trim().is_empty())
+        .map(|message| format!(" Message: {message}"))
+        .unwrap_or_default();
+
+    match action {
+        InterventionAction::Allow => format!(
+            "{surface} passed local checks. Findings: {finding_text}.{rule_sentence}"
+        ),
+        InterventionAction::Warn => format!(
+            "{surface} was allowed with a warning. Findings: {finding_text}.{rule_sentence}{message_sentence}"
+        ),
+        InterventionAction::Redact => format!(
+            "{surface} was redacted locally for: {}. Findings: {finding_text}.{rule_sentence}{message_sentence}",
+            list_or_none(redacted_categories)
+        ),
+        InterventionAction::Block => format!(
+            "{surface} was blocked before delivery or provider use. Findings: {finding_text}.{rule_sentence}{message_sentence}"
+        ),
+        InterventionAction::SafeCompletion => format!(
+            "{surface} triggered a safe-completion response. Findings: {finding_text}.{rule_sentence}{message_sentence}"
+        ),
+        InterventionAction::Rewrite => format!(
+            "{surface} was rewritten before delivery. Findings: {finding_text}.{rule_sentence}{message_sentence}"
+        ),
+        InterventionAction::RewriteOrBlock => format!(
+            "{surface} required rewrite-or-block handling. Findings: {finding_text}.{rule_sentence}{message_sentence}"
+        ),
+    }
+}
+
+fn list_or_none(values: &[String]) -> String {
+    if values.is_empty() {
+        "none".to_owned()
+    } else {
+        values.join(", ")
+    }
+}
+
+fn matched_rule_labels(rules: &[MatchedRule]) -> Vec<String> {
+    rules
+        .iter()
+        .map(|rule| {
+            if rule.safety_floor {
+                format!("{}/{} (Safety Floor)", rule.pack_id, rule.rule_id)
+            } else {
+                format!("{}/{}", rule.pack_id, rule.rule_id)
+            }
+        })
         .collect()
 }
 
@@ -1150,6 +1363,7 @@ fn render_chat_page(
       article.append(label, body);
       if (meta) {{
         const small = document.createElement('small');
+        small.className = 'intervention-explanation';
         small.textContent = meta;
         article.append(small);
       }}
@@ -1191,10 +1405,9 @@ fn render_chat_page(
       }}
 
       const chat = await response.json();
-      const inputFindings = chat.input.findingCategories.join(', ') || 'none';
-      const outputAction = chat.output ? chat.output.action : 'not_run';
+      const outputExplanation = chat.output ? chat.output.explanation : 'Output review was not run because no model provider was called.';
       const assistantText = chat.answer || 'No answer was delivered.';
-      const interventionMeta = `Input: ${{chat.input.action}} · Output: ${{outputAction}} · findings: ${{inputFindings}}`;
+      const interventionMeta = `${{chat.input.explanation}} ${{outputExplanation}}`;
       appendMessage('user', userText);
       appendMessage('assistant', assistantText, interventionMeta);
       result.textContent = `${{chat.cloudDisclosure}} ${{interventionMeta}}`;
@@ -1426,7 +1639,10 @@ fn render_settings_page(
     provider: &CloudProviderResponse,
     security: &RequestSecurity,
 ) -> String {
-    let openai_config = if matches!(provider.config.kind, ProviderKind::OpenAiCompatible) {
+    let cloud_config = if matches!(
+        provider.config.kind,
+        ProviderKind::OpenAiCompatible | ProviderKind::OpenRouter
+    ) {
         provider.config.clone()
     } else {
         CloudProviderConfig::openai_compatible_default()
@@ -1436,8 +1652,11 @@ fn render_settings_page(
     } else {
         CloudProviderConfig::ollama_local_default()
     };
-    let openai_enabled_checked = checked(
-        matches!(provider.config.kind, ProviderKind::OpenAiCompatible) && provider.config.enabled,
+    let cloud_enabled_checked = checked(
+        matches!(
+            provider.config.kind,
+            ProviderKind::OpenAiCompatible | ProviderKind::OpenRouter
+        ) && provider.config.enabled,
     );
     let ollama_enabled_checked =
         checked(matches!(provider.config.kind, ProviderKind::Ollama) && provider.config.enabled);
@@ -1504,10 +1723,15 @@ fn render_settings_page(
       <p class="eyebrow">Cloud BYOK</p>
       <h2>OpenAI-compatible provider</h2>
       <p><strong>CLOUD MODE:</strong> prompts may be sent to this provider only after local guardrail checks.</p>
+      <p>Presets fill known endpoints, but all cloud providers still use BYOK and the same local mediation boundary.</p>
       <p>{provider_key_status}</p>
+      <div class="button-row presets" aria-label="Cloud provider presets">
+        <button id="preset-openai" type="button" class="secondary">Use OpenAI preset</button>
+        <button id="preset-openrouter" type="button" class="secondary">Use OpenRouter preset</button>
+      </div>
       <form id="cloud-provider-form">
         <input type="hidden" name="providerId" value="{provider_id}">
-        <input type="hidden" name="kind" value="open_ai_compatible">
+        <input type="hidden" name="kind" value="{provider_kind}">
 
         <label for="provider-name">Display name</label>
         <input id="provider-name" name="displayName" value="{provider_name}">
@@ -1526,7 +1750,10 @@ fn render_settings_page(
           Enable this cloud provider
         </label>
 
-        <button type="submit">Save provider</button>
+        <div class="button-row">
+          <button type="submit">Save provider</button>
+          <button id="cloud-provider-test" type="button" class="secondary">Test provider</button>
+        </div>
         <output id="cloud-provider-result" role="status"></output>
       </form>
     </section>
@@ -1536,6 +1763,9 @@ fn render_settings_page(
       <h2>Ollama on this computer</h2>
       <p><strong>LOCAL MODEL MODE:</strong> prompts are sent to Ollama on <code>localhost</code> only after local guardrail checks.</p>
       <p>Before using this, install Ollama, run <code>ollama serve</code>, and pull a model such as <code>ollama pull llama3.2</code>.</p>
+      <div class="button-row presets" aria-label="Local provider presets">
+        <button id="preset-ollama-default" type="button" class="secondary">Use Ollama local default</button>
+      </div>
       <form id="ollama-provider-form">
         <input type="hidden" name="providerId" value="{ollama_provider_id}">
         <input type="hidden" name="kind" value="ollama">
@@ -1554,7 +1784,10 @@ fn render_settings_page(
           Enable local Ollama provider
         </label>
 
-        <button type="submit">Save Ollama provider</button>
+        <div class="button-row">
+          <button type="submit">Save Ollama provider</button>
+          <button id="ollama-provider-test" type="button" class="secondary">Test Ollama</button>
+        </div>
         <output id="ollama-provider-result" role="status"></output>
       </form>
     </section>
@@ -1566,8 +1799,98 @@ fn render_settings_page(
     const result = document.getElementById('save-result');
     const cloudForm = document.getElementById('cloud-provider-form');
     const cloudResult = document.getElementById('cloud-provider-result');
+    const cloudTest = document.getElementById('cloud-provider-test');
+    const presetOpenAi = document.getElementById('preset-openai');
+    const presetOpenRouter = document.getElementById('preset-openrouter');
     const ollamaForm = document.getElementById('ollama-provider-form');
     const ollamaResult = document.getElementById('ollama-provider-result');
+    const ollamaTest = document.getElementById('ollama-provider-test');
+    const presetOllamaDefault = document.getElementById('preset-ollama-default');
+
+    function applyProviderPreset(formElement, preset) {{
+      formElement.providerId.value = preset.providerId;
+      formElement.displayName.value = preset.displayName;
+      formElement.kind.value = preset.kind;
+      formElement.baseUrl.value = preset.baseUrl;
+      formElement.model.value = preset.model;
+    }}
+
+    function cloudProviderPayload() {{
+      return {{
+        providerId: cloudForm.providerId.value,
+        displayName: cloudForm.displayName.value,
+        kind: cloudForm.kind.value,
+        baseUrl: cloudForm.baseUrl.value,
+        model: cloudForm.model.value,
+        enabled: cloudForm.enabled.checked,
+        apiKey: cloudForm.apiKey.value || null,
+      }};
+    }}
+
+    function ollamaProviderPayload() {{
+      return {{
+        providerId: ollamaForm.providerId.value,
+        displayName: ollamaForm.displayName.value,
+        kind: ollamaForm.kind.value,
+        baseUrl: ollamaForm.baseUrl.value,
+        model: ollamaForm.model.value,
+        enabled: ollamaForm.enabled.checked,
+        apiKey: null,
+      }};
+    }}
+
+    async function testProvider(payload, output) {{
+      output.textContent = 'Checking provider…';
+      const response = await fetch('/api/provider-health', {{
+        method: 'POST',
+        headers: {{
+          'content-type': 'application/json',
+          'x-harness-session': token,
+        }},
+        body: JSON.stringify(payload),
+      }});
+
+      if (!response.ok) {{
+        output.textContent = await response.text();
+        return;
+      }}
+
+      const health = await response.json();
+      output.textContent = `${{health.healthy ? 'Ready' : 'Not ready'}}: ${{health.message}}`;
+    }}
+
+    presetOpenAi.addEventListener('click', () => {{
+      applyProviderPreset(cloudForm, {{
+        providerId: 'openai_compatible_default',
+        displayName: 'OpenAI-compatible',
+        kind: 'open_ai_compatible',
+        baseUrl: 'https://api.openai.com/v1',
+        model: 'gpt-4o-mini',
+      }});
+      cloudResult.textContent = 'OpenAI preset applied. Add your API key, test, then save.';
+    }});
+
+    presetOpenRouter.addEventListener('click', () => {{
+      applyProviderPreset(cloudForm, {{
+        providerId: 'openrouter',
+        displayName: 'OpenRouter',
+        kind: 'open_router',
+        baseUrl: 'https://openrouter.ai/api/v1',
+        model: 'openai/gpt-4o-mini',
+      }});
+      cloudResult.textContent = 'OpenRouter preset applied. Add your API key, test, then save.';
+    }});
+
+    presetOllamaDefault.addEventListener('click', () => {{
+      applyProviderPreset(ollamaForm, {{
+        providerId: 'ollama_local',
+        displayName: 'Ollama local',
+        kind: 'ollama',
+        baseUrl: 'http://127.0.0.1:11434',
+        model: 'llama3.2',
+      }});
+      ollamaResult.textContent = 'Ollama local preset applied. Run `ollama pull llama3.2`, test, then save.';
+    }});
 
     form.addEventListener('submit', async (event) => {{
       event.preventDefault();
@@ -1603,15 +1926,7 @@ fn render_settings_page(
       event.preventDefault();
       cloudResult.textContent = 'Saving provider…';
 
-      const payload = {{
-        providerId: cloudForm.providerId.value,
-        displayName: cloudForm.displayName.value,
-        kind: cloudForm.kind.value,
-        baseUrl: cloudForm.baseUrl.value,
-        model: cloudForm.model.value,
-        enabled: cloudForm.enabled.checked,
-        apiKey: cloudForm.apiKey.value || null,
-      }};
+      const payload = cloudProviderPayload();
 
       const response = await fetch('/api/cloud-provider', {{
         method: 'POST',
@@ -1634,19 +1949,15 @@ fn render_settings_page(
       cloudForm.apiKey.value = '';
     }});
 
+    cloudTest.addEventListener('click', async () => {{
+      await testProvider(cloudProviderPayload(), cloudResult);
+    }});
+
     ollamaForm.addEventListener('submit', async (event) => {{
       event.preventDefault();
       ollamaResult.textContent = 'Saving Ollama provider…';
 
-      const payload = {{
-        providerId: ollamaForm.providerId.value,
-        displayName: ollamaForm.displayName.value,
-        kind: ollamaForm.kind.value,
-        baseUrl: ollamaForm.baseUrl.value,
-        model: ollamaForm.model.value,
-        enabled: ollamaForm.enabled.checked,
-        apiKey: null,
-      }};
+      const payload = ollamaProviderPayload();
 
       const response = await fetch('/api/cloud-provider', {{
         method: 'POST',
@@ -1664,6 +1975,10 @@ fn render_settings_page(
 
       ollamaResult.textContent = 'Ollama provider saved. Chat will use your local model.';
     }});
+
+    ollamaTest.addEventListener('click', async () => {{
+      await testProvider(ollamaProviderPayload(), ollamaResult);
+    }});
   </script>
 </body>
 </html>"#,
@@ -1675,14 +1990,17 @@ fn render_settings_page(
         theme_options = theme_options(&settings.theme),
         child_checked = checked(settings.profile.child_mode_enabled),
         cloud_checked = checked(settings.profile.cloud_mode_allowed),
-        provider_id = escape_html(&openai_config.provider_id),
-        provider_name = escape_html(&openai_config.display_name),
-        provider_base_url = escape_html(&openai_config.base_url),
-        provider_model = escape_html(&openai_config.model),
-        provider_enabled_checked = openai_enabled_checked,
+        provider_id = escape_html(&cloud_config.provider_id),
+        provider_kind = provider_kind_wire(&cloud_config.kind),
+        provider_name = escape_html(&cloud_config.display_name),
+        provider_base_url = escape_html(&cloud_config.base_url),
+        provider_model = escape_html(&cloud_config.model),
+        provider_enabled_checked = cloud_enabled_checked,
         provider_key_status = if provider.has_api_key
-            && matches!(provider.config.kind, ProviderKind::OpenAiCompatible)
-        {
+            && matches!(
+                provider.config.kind,
+                ProviderKind::OpenAiCompatible | ProviderKind::OpenRouter
+            ) {
             "API key saved in OS keychain. Leave blank to keep it."
         } else {
             "No API key saved yet."
@@ -1751,6 +2069,17 @@ fn checked(value: bool) -> &'static str {
         "checked"
     } else {
         ""
+    }
+}
+
+fn provider_kind_wire(kind: &ProviderKind) -> &'static str {
+    match kind {
+        ProviderKind::LlamaCpp => "llama_cpp",
+        ProviderKind::OpenAiCompatible => "open_ai_compatible",
+        ProviderKind::Anthropic => "anthropic",
+        ProviderKind::Gemini => "gemini",
+        ProviderKind::OpenRouter => "open_router",
+        ProviderKind::Ollama => "ollama",
     }
 }
 
@@ -1872,7 +2201,7 @@ spec:
             config: &CloudProviderConfig,
             key_store: Arc<dyn ApiKeyStore>,
         ) -> Result<Box<dyn ModelProvider>, ModelRuntimeError> {
-            if matches!(config.kind, ProviderKind::OpenAiCompatible)
+            if is_cloud_provider_kind(&config.kind)
                 && key_store.get_api_key(&config.provider_id)?.is_none()
             {
                 return Err(ModelRuntimeError::MissingApiKey {
@@ -1923,6 +2252,36 @@ spec:
             "unexpected response: {response}"
         );
         assert!(response.contains("Default profile"));
+
+        drop(server);
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settings_page_includes_cloud_and_local_provider_presets() {
+        let db_path = unique_temp_db_path();
+        let server = spawn(UiServerConfig {
+            settings_db_path: db_path.clone(),
+        })
+        .await
+        .expect("server starts");
+
+        let response = raw_http_request(
+            server.local_addr(),
+            &format!(
+                "GET /settings HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                server.local_addr().port()
+            ),
+        );
+
+        assert!(
+            response.starts_with("HTTP/1.1 200 OK"),
+            "unexpected response: {response}"
+        );
+        assert!(response.contains("Use OpenAI preset"));
+        assert!(response.contains("Use OpenRouter preset"));
+        assert!(response.contains("Use Ollama local default"));
+        assert!(response.contains("https://openrouter.ai/api/v1"));
 
         drop(server);
         let _ = fs::remove_file(db_path);
@@ -2015,6 +2374,141 @@ spec:
         let db_bytes = fs::read(&db_path).expect("database can be read for test assertion");
         let db_text = String::from_utf8_lossy(&db_bytes);
         assert!(!db_text.contains(secret));
+
+        drop(server);
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn openrouter_preset_config_uses_openai_compatible_provider_boundary() {
+        let db_path = unique_temp_db_path();
+        let secret = "sk-or-test-secret";
+        let fake_provider = FakeModelProvider::new("Respuesta desde OpenRouter falso.");
+        let server = spawn_with_dependencies(
+            UiServerConfig {
+                settings_db_path: db_path.clone(),
+            },
+            Arc::new(InMemoryApiKeyStore::new()),
+            Arc::new(RecordingProviderFactory {
+                provider: fake_provider.clone(),
+            }),
+        )
+        .await
+        .expect("server starts");
+        let provider_body = serde_json::json!({
+            "providerId": "openrouter",
+            "displayName": "OpenRouter",
+            "kind": "open_router",
+            "baseUrl": "https://openrouter.ai/api/v1",
+            "model": "openai/gpt-4o-mini",
+            "enabled": true,
+            "apiKey": secret,
+        })
+        .to_string();
+
+        let provider_response = post_json(&server, "/api/cloud-provider", &provider_body);
+        assert!(
+            provider_response.starts_with("HTTP/1.1 200 OK"),
+            "unexpected response: {provider_response}"
+        );
+        assert!(provider_response.contains(r#""kind":"open_router""#));
+        assert!(provider_response.contains(r#""hasApiKey":true"#));
+        assert!(!provider_response.contains(secret));
+
+        let chat_body = serde_json::json!({ "message": "Explícame ayuda mutua." }).to_string();
+        let chat_response = post_json(&server, "/api/chat", &chat_body);
+
+        assert!(
+            chat_response.starts_with("HTTP/1.1 200 OK"),
+            "unexpected response: {chat_response}"
+        );
+        assert!(chat_response.contains(r#""providerCalled":true"#));
+        assert!(chat_response.contains(r#""cloudMode":true"#));
+        assert!(chat_response.contains(r#""kind":"open_router""#));
+        assert!(chat_response.contains("Respuesta desde OpenRouter falso."));
+        assert_eq!(fake_provider.seen_envelopes().len(), 1);
+
+        let db_bytes = fs::read(&db_path).expect("database can be read for test assertion");
+        let db_text = String::from_utf8_lossy(&db_bytes);
+        assert!(!db_text.contains(secret));
+
+        drop(server);
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn provider_health_api_checks_ollama_without_api_key_or_cloud_mode() {
+        let db_path = unique_temp_db_path();
+        let fake_provider = FakeModelProvider::new("health does not generate");
+        let server = spawn_with_dependencies(
+            UiServerConfig {
+                settings_db_path: db_path.clone(),
+            },
+            Arc::new(InMemoryApiKeyStore::new()),
+            Arc::new(RecordingProviderFactory {
+                provider: fake_provider.clone(),
+            }),
+        )
+        .await
+        .expect("server starts");
+        let body = serde_json::json!({
+            "providerId": "ollama_local",
+            "displayName": "Ollama local",
+            "kind": "ollama",
+            "baseUrl": "http://127.0.0.1:11434",
+            "model": "llama3.2",
+            "enabled": true,
+            "apiKey": null,
+        })
+        .to_string();
+
+        let response = post_json(&server, "/api/provider-health", &body);
+
+        assert!(
+            response.starts_with("HTTP/1.1 200 OK"),
+            "unexpected response: {response}"
+        );
+        assert!(response.contains(r#""healthy":true"#));
+        assert!(response.contains("provider `fake_provider` is configured"));
+        assert!(fake_provider.seen_envelopes().is_empty());
+
+        drop(server);
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn provider_health_api_reports_missing_cloud_api_key_without_saving() {
+        let db_path = unique_temp_db_path();
+        let server = spawn_with_dependencies(
+            UiServerConfig {
+                settings_db_path: db_path.clone(),
+            },
+            Arc::new(InMemoryApiKeyStore::new()),
+            Arc::new(RecordingProviderFactory {
+                provider: FakeModelProvider::new("health does not generate"),
+            }),
+        )
+        .await
+        .expect("server starts");
+        let body = serde_json::json!({
+            "providerId": "openai_compatible_default",
+            "displayName": "OpenAI-compatible",
+            "kind": "open_ai_compatible",
+            "baseUrl": "https://api.openai.com/v1",
+            "model": "gpt-4o-mini",
+            "enabled": true,
+            "apiKey": null,
+        })
+        .to_string();
+
+        let response = post_json(&server, "/api/provider-health", &body);
+
+        assert!(
+            response.starts_with("HTTP/1.1 200 OK"),
+            "unexpected response: {response}"
+        );
+        assert!(response.contains(r#""healthy":false"#));
+        assert!(response.contains("missing API key"));
 
         drop(server);
         let _ = fs::remove_file(db_path);
@@ -2222,6 +2716,9 @@ spec:
         assert!(response.contains(r#""providerCalled":false"#));
         assert!(response.contains(r#""action":"block""#));
         assert!(response.contains(r#""findingCategories":["email"]"#));
+        assert!(response
+            .contains(r#""explanation":"Input was blocked before delivery or provider use."#));
+        assert!(response.contains("Safety Floor"));
         assert!(!response.contains("learner@example.com"));
         assert!(!response.contains(secret));
         assert!(fake_provider.seen_envelopes().is_empty());

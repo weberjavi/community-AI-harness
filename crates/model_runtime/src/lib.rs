@@ -14,4 +14,6 @@ pub use credentials::{ApiKeyStore, InMemoryApiKeyStore, KeychainApiKeyStore};
 pub use error::ModelRuntimeError;
 pub use ollama::OllamaProvider;
 pub use openai_compatible::OpenAiCompatibleProvider;
-pub use provider::{FakeModelProvider, ModelProvider, ModelResponse, ModelToken};
+pub use provider::{
+    FakeModelProvider, ModelProvider, ModelProviderHealth, ModelResponse, ModelToken,
+};
