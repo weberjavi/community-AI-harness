@@ -10,9 +10,10 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use harness_domain::{AgeBand, AppSettings, HistoryMode, RawUserInput};
+use harness_domain::{AgeBand, AppSettings, CloudProviderConfig, HistoryMode, RawUserInput};
 use harness_guardrails::{evaluate_input, InputDecision, LocalDetectors};
 use harness_local_store::{InstalledGuardrailPack, SettingsStore};
+use harness_model_runtime::ApiKeyStore;
 use harness_packs::{
     compose_policy_stack, import_pack_yaml, load_official_packs, ActivePolicyStack, GuardrailPack,
     PackSource, PackTrustLevel,
@@ -70,6 +71,7 @@ impl Drop for UiServerHandle {
 struct ServerState {
     store: SettingsStore,
     security: RequestSecurity,
+    api_key_store: Arc<dyn ApiKeyStore>,
 }
 
 #[derive(Clone)]
@@ -146,6 +148,7 @@ pub async fn spawn(config: UiServerConfig) -> Result<UiServerHandle> {
     ensure_loopback(local_addr)?;
 
     let store = SettingsStore::open(config.settings_db_path)?;
+    let api_key_store = default_api_key_store()?;
     let session_token = generate_session_token();
     let base_url = format!("http://127.0.0.1:{}", local_addr.port());
     let state = Arc::new(ServerState {
@@ -155,6 +158,7 @@ pub async fn spawn(config: UiServerConfig) -> Result<UiServerHandle> {
             base_url: base_url.clone(),
             session_token: session_token.clone(),
         },
+        api_key_store,
     });
 
     let app = router(state);
@@ -176,12 +180,28 @@ pub async fn spawn(config: UiServerConfig) -> Result<UiServerHandle> {
     })
 }
 
+fn default_api_key_store() -> Result<Arc<dyn ApiKeyStore>> {
+    #[cfg(test)]
+    {
+        Ok(Arc::new(harness_model_runtime::InMemoryApiKeyStore::new()))
+    }
+
+    #[cfg(not(test))]
+    {
+        Ok(Arc::new(harness_model_runtime::KeychainApiKeyStore::new()?))
+    }
+}
+
 fn router(state: Arc<ServerState>) -> Router {
     Router::new()
         .route("/", get(chat_page))
         .route("/settings", get(settings_page))
         .route("/packs", get(packs_page))
         .route("/api/settings", get(read_settings).post(write_settings))
+        .route(
+            "/api/cloud-provider",
+            get(read_cloud_provider).post(save_cloud_provider),
+        )
         .route("/api/scan", get(method_not_allowed).post(scan_user_input))
         .route("/api/packs", get(read_packs))
         .route(
@@ -211,7 +231,12 @@ async fn settings_page(
 ) -> Result<Html<String>, UiError> {
     state.security.require_read(&headers)?;
     let settings = state.store.load_settings()?;
-    Ok(Html(render_settings_page(&settings, &state.security)))
+    let provider = build_cloud_provider_response(&state)?;
+    Ok(Html(render_settings_page(
+        &settings,
+        &provider,
+        &state.security,
+    )))
 }
 
 async fn packs_page(
@@ -259,6 +284,58 @@ async fn write_settings(
 
     state.store.save_settings(&settings)?;
     Ok(Json(settings))
+}
+
+async fn read_cloud_provider(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+) -> Result<Json<CloudProviderResponse>, UiError> {
+    state.security.require_read(&headers)?;
+    Ok(Json(build_cloud_provider_response(&state)?))
+}
+
+async fn save_cloud_provider(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(request): Json<CloudProviderRequest>,
+) -> Result<Json<CloudProviderResponse>, UiError> {
+    state.security.require_mutation(&headers)?;
+
+    let config = CloudProviderConfig {
+        provider_id: request.provider_id,
+        display_name: request.display_name,
+        kind: request.kind,
+        base_url: request.base_url,
+        model: request.model,
+        enabled: request.enabled,
+    };
+    config
+        .validate()
+        .map_err(|error| UiError::bad_request(error.to_string()))?;
+    state.store.save_cloud_provider_config(&config)?;
+
+    if let Some(api_key) = request
+        .api_key
+        .as_ref()
+        .map(|key| key.trim())
+        .filter(|key| !key.is_empty())
+    {
+        state
+            .api_key_store
+            .save_api_key(&config.provider_id, api_key)
+            .map_err(|error| UiError::internal(error.to_string()))?;
+    }
+
+    let mut settings = state.store.load_settings()?;
+    settings.profile.cloud_mode_allowed = config.enabled;
+    settings.profile.selected_provider_id = if config.enabled {
+        Some(config.provider_id.clone())
+    } else {
+        None
+    };
+    state.store.save_settings(&settings)?;
+
+    Ok(Json(build_cloud_provider_response(&state)?))
 }
 
 async fn scan_user_input(
@@ -328,6 +405,25 @@ struct SettingsPatch {
     cloud_mode_allowed: bool,
     age_band: AgeBand,
     history_mode: HistoryMode,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CloudProviderRequest {
+    provider_id: String,
+    display_name: String,
+    kind: harness_domain::ProviderKind,
+    base_url: String,
+    model: String,
+    enabled: bool,
+    api_key: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CloudProviderResponse {
+    config: CloudProviderConfig,
+    has_api_key: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -447,6 +543,23 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
         diff |= left ^ right;
     }
     diff == 0
+}
+
+fn build_cloud_provider_response(state: &ServerState) -> Result<CloudProviderResponse> {
+    let config = state
+        .store
+        .load_cloud_provider_config()?
+        .unwrap_or_else(CloudProviderConfig::openai_compatible_default);
+    let has_api_key = state
+        .api_key_store
+        .get_api_key(&config.provider_id)
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?
+        .is_some();
+
+    Ok(CloudProviderResponse {
+        config,
+        has_api_key,
+    })
 }
 
 fn build_active_policy_stack(store: &SettingsStore) -> Result<ActivePolicyStack> {
@@ -818,7 +931,11 @@ fn render_imported_pack_card(pack: &PackSummary) -> String {
     )
 }
 
-fn render_settings_page(settings: &AppSettings, security: &RequestSecurity) -> String {
+fn render_settings_page(
+    settings: &AppSettings,
+    provider: &CloudProviderResponse,
+    security: &RequestSecurity,
+) -> String {
     format!(
         r#"<!doctype html>
 <html lang="en">
@@ -838,7 +955,7 @@ fn render_settings_page(settings: &AppSettings, security: &RequestSecurity) -> S
     </nav>
 
     <section class="notice">
-      Settings are stored locally in SQLite. No accounts or hosted backend are used.
+      Settings are stored locally in SQLite. API keys are stored in the OS keychain and never in SQLite.
     </section>
 
     <section class="panel">
@@ -869,11 +986,42 @@ fn render_settings_page(settings: &AppSettings, security: &RequestSecurity) -> S
 
         <label class="checkbox">
           <input id="cloud-mode" name="cloudModeAllowed" type="checkbox" {cloud_checked}>
-          Allow cloud providers later. The UI must make CLOUD MODE explicit before use.
+          Allow cloud providers. CLOUD MODE is shown explicitly before model use.
         </label>
 
         <button type="submit">Save settings</button>
         <output id="save-result" role="status"></output>
+      </form>
+    </section>
+
+    <section class="panel">
+      <p class="eyebrow">Cloud BYOK</p>
+      <h2>OpenAI-compatible provider</h2>
+      <p><strong>CLOUD MODE:</strong> prompts may be sent to this provider only after local guardrail checks.</p>
+      <p>{provider_key_status}</p>
+      <form id="cloud-provider-form">
+        <input type="hidden" name="providerId" value="{provider_id}">
+        <input type="hidden" name="kind" value="open_ai_compatible">
+
+        <label for="provider-name">Display name</label>
+        <input id="provider-name" name="displayName" value="{provider_name}">
+
+        <label for="provider-base-url">Base URL</label>
+        <input id="provider-base-url" name="baseUrl" value="{provider_base_url}" placeholder="https://api.openai.com/v1">
+
+        <label for="provider-model">Model</label>
+        <input id="provider-model" name="model" value="{provider_model}" placeholder="gpt-4o-mini">
+
+        <label for="provider-api-key">API key</label>
+        <input id="provider-api-key" name="apiKey" type="password" autocomplete="off" placeholder="Leave blank to keep saved key">
+
+        <label class="checkbox">
+          <input id="provider-enabled" name="enabled" type="checkbox" {provider_enabled_checked}>
+          Enable this cloud provider
+        </label>
+
+        <button type="submit">Save provider</button>
+        <output id="cloud-provider-result" role="status"></output>
       </form>
     </section>
   </main>
@@ -882,6 +1030,8 @@ fn render_settings_page(settings: &AppSettings, security: &RequestSecurity) -> S
     const token = document.querySelector('meta[name="harness-session"]').content;
     const form = document.getElementById('settings-form');
     const result = document.getElementById('save-result');
+    const cloudForm = document.getElementById('cloud-provider-form');
+    const cloudResult = document.getElementById('cloud-provider-result');
 
     form.addEventListener('submit', async (event) => {{
       event.preventDefault();
@@ -912,6 +1062,41 @@ fn render_settings_page(settings: &AppSettings, security: &RequestSecurity) -> S
 
       result.textContent = 'Saved locally.';
     }});
+
+    cloudForm.addEventListener('submit', async (event) => {{
+      event.preventDefault();
+      cloudResult.textContent = 'Saving provider…';
+
+      const payload = {{
+        providerId: cloudForm.providerId.value,
+        displayName: cloudForm.displayName.value,
+        kind: cloudForm.kind.value,
+        baseUrl: cloudForm.baseUrl.value,
+        model: cloudForm.model.value,
+        enabled: cloudForm.enabled.checked,
+        apiKey: cloudForm.apiKey.value || null,
+      }};
+
+      const response = await fetch('/api/cloud-provider', {{
+        method: 'POST',
+        headers: {{
+          'content-type': 'application/json',
+          'x-harness-session': token,
+        }},
+        body: JSON.stringify(payload),
+      }});
+
+      if (!response.ok) {{
+        cloudResult.textContent = await response.text();
+        return;
+      }}
+
+      const saved = await response.json();
+      cloudResult.textContent = saved.hasApiKey
+        ? 'Provider saved. API key is in OS keychain.'
+        : 'Provider saved without an API key.';
+      cloudForm.apiKey.value = '';
+    }});
   </script>
 </body>
 </html>"#,
@@ -923,6 +1108,16 @@ fn render_settings_page(settings: &AppSettings, security: &RequestSecurity) -> S
         theme_options = theme_options(&settings.theme),
         child_checked = checked(settings.profile.child_mode_enabled),
         cloud_checked = checked(settings.profile.cloud_mode_allowed),
+        provider_id = escape_html(&provider.config.provider_id),
+        provider_name = escape_html(&provider.config.display_name),
+        provider_base_url = escape_html(&provider.config.base_url),
+        provider_model = escape_html(&provider.config.model),
+        provider_enabled_checked = checked(provider.config.enabled),
+        provider_key_status = if provider.has_api_key {
+            "API key saved in OS keychain. Leave blank to keep it."
+        } else {
+            "No API key saved yet."
+        },
     )
 }
 
@@ -1148,6 +1343,53 @@ spec:
             "unexpected response: {accepted}"
         );
         assert!(accepted.contains("Phase tester"));
+
+        drop(server);
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cloud_provider_api_saves_key_outside_sqlite() {
+        let db_path = unique_temp_db_path();
+        let server = spawn(UiServerConfig {
+            settings_db_path: db_path.clone(),
+        })
+        .await
+        .expect("server starts");
+        let secret = "sk-test-cloud-secret";
+        let body = serde_json::json!({
+            "providerId": "openai_compatible_default",
+            "displayName": "OpenAI-compatible",
+            "kind": "open_ai_compatible",
+            "baseUrl": "https://api.openai.com/v1",
+            "model": "gpt-4o-mini",
+            "enabled": true,
+            "apiKey": secret,
+        })
+        .to_string();
+
+        let response = raw_http_request(
+            server.local_addr(),
+            &format!(
+                "POST /api/cloud-provider HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\n{session_header}: {token}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}",
+                port = server.local_addr().port(),
+                origin = server.base_url(),
+                session_header = SESSION_HEADER,
+                token = server.session_token(),
+                length = body.len(),
+            ),
+        );
+
+        assert!(
+            response.starts_with("HTTP/1.1 200 OK"),
+            "unexpected response: {response}"
+        );
+        assert!(response.contains(r#""hasApiKey":true"#));
+        assert!(!response.contains(secret));
+
+        let db_bytes = fs::read(&db_path).expect("database can be read for test assertion");
+        let db_text = String::from_utf8_lossy(&db_bytes);
+        assert!(!db_text.contains(secret));
 
         drop(server);
         let _ = fs::remove_file(db_path);

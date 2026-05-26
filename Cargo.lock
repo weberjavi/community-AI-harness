@@ -2258,6 +2258,7 @@ dependencies = [
  "harness_domain",
  "harness_guardrails",
  "harness_local_store",
+ "harness_model_runtime",
  "harness_packs",
  "rand 0.8.6",
  "serde",
