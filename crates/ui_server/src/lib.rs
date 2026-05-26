@@ -582,6 +582,11 @@ pub fn ui_server_ready() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::TcpStream;
+    use std::path::PathBuf;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     #[test]
     fn generated_session_tokens_are_hex_and_long_enough() {
@@ -596,5 +601,114 @@ mod tests {
         assert!(constant_time_eq(b"same", b"same"));
         assert!(!constant_time_eq(b"same", b"different"));
         assert!(!constant_time_eq(b"same", b"same-but-longer"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spawned_server_binds_to_loopback_and_reads_settings() {
+        let db_path = unique_temp_db_path();
+        let server = spawn(UiServerConfig {
+            settings_db_path: db_path.clone(),
+        })
+        .await
+        .expect("server starts");
+
+        assert!(server.local_addr().ip().is_loopback());
+
+        let response = raw_http_request(
+            server.local_addr(),
+            &format!(
+                "GET /api/settings HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                server.local_addr().port()
+            ),
+        );
+
+        assert!(
+            response.starts_with("HTTP/1.1 200 OK"),
+            "unexpected response: {response}"
+        );
+        assert!(response.contains("Default profile"));
+
+        drop(server);
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mutating_settings_requires_origin_and_session_token() {
+        let db_path = unique_temp_db_path();
+        let server = spawn(UiServerConfig {
+            settings_db_path: db_path.clone(),
+        })
+        .await
+        .expect("server starts");
+        let body = r#"{"displayName":"Phase tester","theme":"dark","childModeEnabled":false,"cloudModeAllowed":false,"ageBand":"adult","historyMode":"metadata_only"}"#;
+
+        let rejected = raw_http_request(
+            server.local_addr(),
+            &format!(
+                "POST /api/settings HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}",
+                port = server.local_addr().port(),
+                origin = server.base_url(),
+                length = body.len(),
+            ),
+        );
+        assert!(
+            rejected.starts_with("HTTP/1.1 403 Forbidden"),
+            "unexpected response: {rejected}"
+        );
+
+        let accepted = raw_http_request(
+            server.local_addr(),
+            &format!(
+                "POST /api/settings HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\n{session_header}: {token}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}",
+                port = server.local_addr().port(),
+                origin = server.base_url(),
+                session_header = SESSION_HEADER,
+                token = server.session_token(),
+                length = body.len(),
+            ),
+        );
+        assert!(
+            accepted.starts_with("HTTP/1.1 200 OK"),
+            "unexpected response: {accepted}"
+        );
+        assert!(accepted.contains("Phase tester"));
+
+        drop(server);
+        let _ = fs::remove_file(db_path);
+    }
+
+    fn raw_http_request(addr: SocketAddr, request: &str) -> String {
+        let mut stream = TcpStream::connect(addr).expect("connects to local server");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("sets read timeout");
+        stream
+            .write_all(request.as_bytes())
+            .expect("writes request");
+        let mut response = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(count) => response.extend_from_slice(&chunk[..count]),
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+                        && !response.is_empty() =>
+                {
+                    break;
+                }
+                Err(error) => panic!("reads response: {error}"),
+            }
+        }
+
+        String::from_utf8(response).expect("response is utf8")
+    }
+
+    fn unique_temp_db_path() -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock is after unix epoch")
+            .as_nanos();
+        std::env::temp_dir().join(format!("community-ai-harness-ui-test-{nanos}.sqlite3"))
     }
 }
