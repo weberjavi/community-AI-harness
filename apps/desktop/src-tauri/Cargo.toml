@@ -1,0 +1,12 @@
+[package]
+name = "community_ai_harness_desktop"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+harness_ui_server = { path = "../../../crates/ui_server" }
+
+[[bin]]
+name = "community-ai-harness"
+path = "src/main.rs"

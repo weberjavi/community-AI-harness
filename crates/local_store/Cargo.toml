@@ -1,0 +1,11 @@
+[package]
+name = "harness_local_store"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+harness_domain = { path = "../domain" }
+
+[lib]
+path = "src/lib.rs"

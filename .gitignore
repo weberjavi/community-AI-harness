@@ -1,0 +1,12 @@
+/target/
+
+# macOS
+.DS_Store
+
+# Tauri/Rust local build outputs
+/apps/desktop/src-tauri/target/
+
+# Local runtime data
+*.sqlite
+*.sqlite3
+*.db
