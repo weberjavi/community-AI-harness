@@ -5,6 +5,7 @@
 
 # Tauri/Rust local build outputs
 /apps/desktop/src-tauri/target/
+/apps/desktop/src-tauri/gen/
 
 # Local runtime data
 *.sqlite

@@ -2,7 +2,9 @@ use harness_ui_server::{spawn, UiServerConfig, UiServerHandle};
 use std::sync::Mutex;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
-struct DesktopServer(Mutex<Option<UiServerHandle>>);
+struct DesktopServer {
+    _server: Mutex<UiServerHandle>,
+}
 
 fn main() {
     tauri::Builder::default()
@@ -32,7 +34,9 @@ fn main() {
                 .build()
                 .map_err(|error| format!("failed to open desktop window: {error}"))?;
 
-            app.manage(DesktopServer(Mutex::new(Some(server))));
+            app.manage(DesktopServer {
+                _server: Mutex::new(server),
+            });
             Ok(())
         })
         .run(tauri::generate_context!())

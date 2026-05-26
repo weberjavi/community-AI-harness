@@ -203,7 +203,10 @@ async fn datastar_script(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, UiError> {
     state.security.require_read(&headers)?;
-    Ok(([(CONTENT_TYPE, "application/javascript; charset=utf-8")], DATASTAR_JS))
+    Ok((
+        [(CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        DATASTAR_JS,
+    ))
 }
 
 async fn read_settings(
@@ -486,11 +489,7 @@ fn age_options(selected: &AgeBand) -> String {
 fn history_options(selected: &HistoryMode) -> String {
     [
         (HistoryMode::Ephemeral, "ephemeral", "Ephemeral"),
-        (
-            HistoryMode::MetadataOnly,
-            "metadata_only",
-            "Metadata only",
-        ),
+        (HistoryMode::MetadataOnly, "metadata_only", "Metadata only"),
         (HistoryMode::LocalHistory, "local_history", "Local history"),
     ]
     .into_iter()

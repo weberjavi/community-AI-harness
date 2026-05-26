@@ -49,7 +49,9 @@ impl SettingsStore {
             .context("failed to read app settings")?;
 
         match json {
-            Some(json) => serde_json::from_str(&json).context("stored app settings are invalid JSON"),
+            Some(json) => {
+                serde_json::from_str(&json).context("stored app settings are invalid JSON")
+            }
             None => Ok(AppSettings::default()),
         }
     }
@@ -57,7 +59,8 @@ impl SettingsStore {
     pub fn save_settings(&self, settings: &AppSettings) -> Result<()> {
         settings.validate().context("settings failed validation")?;
 
-        let json = serde_json::to_string_pretty(settings).context("failed to encode app settings")?;
+        let json =
+            serde_json::to_string_pretty(settings).context("failed to encode app settings")?;
         let connection = self.connection()?;
         connection
             .execute(

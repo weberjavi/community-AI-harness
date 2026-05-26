@@ -132,9 +132,11 @@ mod tests {
 
     #[test]
     fn child_mode_requires_safety_floor() {
-        let mut profile = UserProfile::default();
-        profile.child_mode_enabled = true;
-        profile.safety_floor_enabled = false;
+        let profile = UserProfile {
+            child_mode_enabled: true,
+            safety_floor_enabled: false,
+            ..UserProfile::default()
+        };
 
         assert_eq!(
             profile.validate(),
