@@ -1,0 +1,19 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Community AI Harness",
+  "version": "0.1.0",
+  "identifier": "dev.safeharness.community-ai-harness",
+  "build": {
+    "frontendDist": "../ui/static"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all"
+  }
+}

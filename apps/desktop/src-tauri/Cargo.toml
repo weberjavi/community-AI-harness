@@ -6,6 +6,11 @@ publish.workspace = true
 
 [dependencies]
 harness_ui_server = { path = "../../../crates/ui_server" }
+tauri.workspace = true
+url.workspace = true
+
+[build-dependencies]
+tauri-build.workspace = true
 
 [[bin]]
 name = "community-ai-harness"
