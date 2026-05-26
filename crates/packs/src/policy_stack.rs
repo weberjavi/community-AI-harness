@@ -40,6 +40,8 @@ pub struct ResolvedRule {
     pub declared_priority: u16,
     pub effective_priority: u32,
     pub action: InterventionAction,
+    pub message: Option<String>,
+    pub rewrite_instruction: Option<String>,
     pub rule: Rule,
 }
 
@@ -151,6 +153,14 @@ pub fn compose_policy_stack(
 }
 
 fn resolve_rule(pack_with_trust: &PackWithTrust, rule: Rule) -> ResolvedRule {
+    let message = rule.message.clone().or_else(|| {
+        rule.message_ref
+            .as_ref()
+            .and_then(|key| pack_with_trust.pack.spec.messages.get(key))
+            .cloned()
+    });
+    let rewrite_instruction = rule.rewrite_instruction.clone();
+
     ResolvedRule {
         pack_id: pack_with_trust.pack.metadata.id.clone(),
         pack_version: pack_with_trust.pack.metadata.version.clone(),
@@ -160,6 +170,8 @@ fn resolve_rule(pack_with_trust: &PackWithTrust, rule: Rule) -> ResolvedRule {
         declared_priority: pack_with_trust.pack.spec.priority,
         effective_priority: effective_priority(pack_with_trust),
         action: rule.action,
+        message,
+        rewrite_instruction,
         rule,
     }
 }

@@ -10,5 +10,8 @@ harness_packs = { path = "../packs" }
 regex.workspace = true
 serde.workspace = true
 
+[dev-dependencies]
+serde_yaml.workspace = true
+
 [lib]
 path = "src/lib.rs"

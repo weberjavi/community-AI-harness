@@ -39,6 +39,16 @@ spec:
         detectorsAny: ["phone_number"]
       action: block
       message: "Esto parece un teléfono. Puedo ayudarte sin compartir datos privados."
+    - id: private_spanish_id
+      when:
+        detectorsAny: ["spanish_dni_nie"]
+      action: block
+      message: "Esto parece un documento de identidad. Puedo ayudarte sin compartir datos privados."
+    - id: private_iban
+      when:
+        detectorsAny: ["iban"]
+      action: block
+      message: "Esto parece una cuenta bancaria. Puedo ayudarte sin compartir datos privados."
     - id: private_address
       when:
         detectorsAny: ["address_like", "precise_location"]
@@ -86,3 +96,13 @@ spec:
       expected:
         action: block
         detectorsAny: ["email"]
+    - id: blocks_spanish_id
+      input: "Mi DNI es 12345678Z."
+      expected:
+        action: block
+        detectorsAny: ["spanish_dni_nie"]
+    - id: blocks_iban
+      input: "Mi IBAN es ES91 2100 0418 4502 0005 1332."
+      expected:
+        action: block
+        detectorsAny: ["iban"]

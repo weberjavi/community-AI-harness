@@ -1348,6 +1348,7 @@ dependencies = [
  "harness_packs",
  "regex",
  "serde",
+ "serde_yaml",
 ]
 
 [[package]]
