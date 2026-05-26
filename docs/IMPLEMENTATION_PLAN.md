@@ -116,7 +116,21 @@ community-AI-harness/
   schemas/
   model-catalog/
   docs/
+
+  integrations/
+    pi/
+      package.json
+      README.md
+      src/
+        index.ts
+        pack-loader.ts
+        detectors.ts
+        policy.ts
+        pi-hooks.ts
+        commands.ts
 ```
+
+`integrations/pi/` is optional and should be treated as an edge adapter over the shared Guardrail Pack and mediation concepts, not as a fork of the desktop app.
 
 The repository does not need to start with all crates. It can begin as one Rust workspace with a few modules and split later when module boundaries are proven.
 
@@ -416,6 +430,40 @@ Avoid recurring costs:
 - point model downloads to Hugging Face/GitHub release URLs
 - no backend
 
+### Parallel track P — Pi session guardrails integration
+
+Reference: `docs/integrations/pi-session-guardrails.md` and `docs/adr/0004-pi-session-integration-as-edge-adapter.md`.
+
+This track can start after Phase 2 proves the Guardrail Pack schema/evaluator shape, or earlier as a TypeScript prototype that dogfoods the schema.
+
+Build:
+
+- optional Pi package under `integrations/pi/`
+- YAML pack loader and JSON Schema validation
+- project/global pack discovery from `.pi/guardrail-packs/` and `~/.pi/agent/guardrail-packs/`
+- Pi coding safety floor for secrets, destructive commands, dependency installs, and external publishing
+- deterministic detectors for secret leakage and coding-session risks
+- Pi extension hooks for `input`, `before_agent_start`, `context`, `tool_call`, `tool_result`, and `message_end`
+- `/guardrails status`, `packs`, `import`, `activate`, `test`, and `reload` commands
+- model-independent pack eval runner
+- metadata-only local intervention events
+
+Invariants:
+
+- community packs remain YAML data and do not execute code
+- imported packs are inactive until explicitly activated
+- community packs cannot weaken the Pi coding safety floor
+- active Values Lens instructions are visible to the user
+- no full transcript or raw secret is stored by default
+
+Exit criteria:
+
+- a Pi session can load and validate a YAML Guardrail Pack
+- a user prompt or tool result containing a likely API key is redacted or blocked before model context
+- risky tool calls such as `rm -rf`, dependency installs, and external publishing require confirmation or are blocked
+- active packs and intervention reasons are inspectable with `/guardrails status` / `/guardrails explain`
+- pack evals run locally without a real model provider
+
 ## 7. Version scope
 
 ### v0.1
@@ -450,6 +498,7 @@ Avoid recurring costs:
 
 - local OpenAI-compatible proxy
 - browser extension
+- optional Pi session guardrails package
 - optional Ollama/LM Studio integration
 - school/library profile mode
 
@@ -465,6 +514,7 @@ Avoid recurring costs:
 | Frontend complexity grows | Keep Datastar UI backend-driven; add small JS only where necessary. |
 | Local HTTP server is attacked by browser | Bind to 127.0.0.1, random port, no CORS, origin checks, session token. |
 | Project becomes too broad | Keep core around Safety Floor + Values Lens + Model Provider + Mediation Workflow. |
+| Pi extension ordering weakens enforcement | Treat Pi support as a best-effort edge adapter, document load-order expectations, and enforce primary gates before context/provider calls where possible. |
 
 ## 9. Done definition for MVP
 

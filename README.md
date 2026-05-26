@@ -72,10 +72,11 @@ Docs:              GitHub Pages
 - `docs/domain/bounded-contexts.md` — context boundaries and ownership
 - `docs/domain/workflows.md` — core workflows and states
 - `docs/domain/domain-model.md` — entities, value objects, aggregates, invariants
+- `docs/integrations/pi-session-guardrails.md` — plan for using Guardrail Packs inside Pi sessions
 - `schemas/guardrail-pack.schema.json` — initial Guardrail Pack schema
 - `official-packs/` — seed YAML packs
 - `model-catalog/models.json` — starter local model catalog placeholder
-- `docs/adr/` — architecture decision records
+- `docs/adr/` — architecture decision records, including Pi integration as an edge adapter
 
 ## Non-goals for the MVP
 

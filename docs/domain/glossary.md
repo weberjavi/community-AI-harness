@@ -10,6 +10,14 @@ Scope: whole product.
 
 Avoid: calling it only a chatbot. The differentiator is mediation, not conversation.
 
+## Pi Session Adapter
+
+An optional Pi extension/package that applies this repository's Guardrail Packs inside a Pi coding-agent session.
+
+Scope: external harness integration edge.
+
+Important: the adapter reuses the shared pack and mediation concepts but does not own the core domain model.
+
 ## Mediated Interaction
 
 One prompt/response lifecycle processed through input scanning, policy evaluation, model execution, output review, and final delivery.
@@ -77,6 +85,16 @@ Built-in, non-disableable safety and privacy rules required in child mode.
 Scope: Guardrail Pack Governance Context.
 
 Examples: block private data leakage, unsafe sexual content, grooming attempts, dangerous instructions, certain self-harm scenarios.
+
+## Pi Coding Safety Floor
+
+Built-in, non-disableable guardrails for Pi coding-agent sessions.
+
+Scope: Pi Session Adapter / Guardrail Pack Governance Context.
+
+Examples: redact likely API keys from prompts and tool outputs, confirm destructive shell commands, confirm external publishing commands, protect credential files, and disclose active values lenses.
+
+Important: community packs may make Pi behavior stricter, but cannot weaken this floor.
 
 ## Values Lens
 

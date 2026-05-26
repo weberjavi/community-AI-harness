@@ -272,3 +272,47 @@ Invariants:
 
 - Official packs should have passing model-independent tests.
 - Failed evals should block official release, but not necessarily block local import.
+
+## Workflow 7: Apply Guardrails in a Pi Session
+
+Purpose:
+
+Apply the same Guardrail Pack and policy-stack concepts inside a Pi coding-agent session through an optional Pi Session Adapter.
+
+Trigger:
+
+A user submits a prompt, Pi is about to call a tool, a tool returns output, or Pi is about to send context to a model provider.
+
+Inputs:
+
+- Pi session event
+- event text, tool call, tool result, or context messages
+- active Pi Guardrail Packs
+- Pi Coding Safety Floor
+
+Outputs:
+
+- transformed prompt/context/tool result
+- blocked or confirmed tool call
+- rewritten or blocked assistant output
+- local metadata-only intervention event
+
+Steps:
+
+1. Load and validate configured packs on Pi session start.
+2. Compose an Active Policy Stack with the Pi Coding Safety Floor.
+3. On user input, run detectors and decide allow/warn/redact/block.
+4. Before agent start, disclose active packs and append values-lens instructions.
+5. Before provider context, redact sensitive findings from accumulated messages.
+6. Before tool execution, block or confirm risky tool calls.
+7. After tool execution, redact sensitive findings from tool results before they re-enter model context.
+8. After assistant output, review and optionally rewrite/block/safe-complete.
+9. Store metadata-only local intervention evidence.
+
+Invariants:
+
+- Community packs cannot weaken the Pi Coding Safety Floor.
+- Guardrail Packs remain YAML data and do not execute code.
+- Active values lenses must be visible to the user.
+- Raw secrets should not be persisted in intervention metadata.
+- The Pi adapter is an edge adapter and must not redefine core Guardrail Pack semantics.

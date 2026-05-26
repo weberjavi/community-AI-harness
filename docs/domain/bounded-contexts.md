@@ -204,6 +204,43 @@ Boundary rule:
 
 The UI can display guardrail decisions, but must not invent them.
 
+## 7. External Harness Integration Context
+
+Strategic role: edge/interface.
+
+Purpose:
+
+Adapt the shared Guardrail Pack and mediation concepts to other local-first harnesses without changing the core domain model. The first planned adapter is the Pi Session Adapter.
+
+Owns:
+
+- Pi extension/package wiring
+- Pi command names and UI prompts
+- mapping Pi events to mediation phases
+- Pi-specific coding safety floor enforcement
+- project/global pack discovery for Pi sessions
+
+Does not own:
+
+- canonical Guardrail Pack schema
+- pack trust semantics
+- core intervention vocabulary
+- model-provider implementation details
+- desktop UI behavior
+
+Core vocabulary:
+
+- Pi Session Adapter
+- Pi Coding Safety Floor
+- Guardrail Pack
+- Active Policy Stack
+- Finding
+- Intervention
+
+Boundary rule:
+
+External harness adapters may translate guardrail decisions into harness-specific hooks, but must not redefine Guardrail Pack semantics.
+
 ## Context relationships
 
 ```text
@@ -212,6 +249,11 @@ Desktop UI
   -> Guardrail Pack Governance
   -> Model Runtime
   -> Local Evidence
+
+External Harness Integration / Pi Session Adapter
+  -> Guardrail Pack Governance
+  -> Interaction Mediation concepts
+  -> Local Evidence metadata
 
 Local Profile and Privacy
   -> provides profile and active settings to mediation and pack composition
@@ -230,3 +272,5 @@ Local Evidence
 - Can the UI bypass the Safety Floor? It should not.
 - Can cloud adapters receive Raw User Input? They should not.
 - Can persistence schema changes force domain vocabulary changes? They should not.
+- Does a Pi adapter redefine Guardrail Pack semantics? It should not.
+- Can a community Pi pack weaken the Pi Coding Safety Floor? It should not.
