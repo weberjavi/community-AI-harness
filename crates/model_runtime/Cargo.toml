@@ -1,0 +1,20 @@
+[package]
+name = "harness_model_runtime"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+harness_domain = { path = "../domain" }
+keyring.workspace = true
+keyring-core.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lib]
+path = "src/lib.rs"
