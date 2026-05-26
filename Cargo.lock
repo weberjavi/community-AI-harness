@@ -1282,6 +1282,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness_packs"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "harness_ui_server"
 version = "0.1.0"
 dependencies = [
