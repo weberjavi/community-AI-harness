@@ -50,12 +50,16 @@ impl Default for UserProfile {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum AgeBand {
+    #[serde(rename = "under_8")]
     Under8,
+    #[serde(rename = "8_10")]
     Age8To10,
+    #[serde(rename = "11_13")]
     Age11To13,
+    #[serde(rename = "14_16")]
     Age14To16,
+    #[serde(rename = "adult")]
     Adult,
 }
 
