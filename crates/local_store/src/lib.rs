@@ -5,7 +5,7 @@
 //! can evolve without leaking SQLite details into core vocabulary.
 
 use anyhow::{bail, Context, Result};
-use harness_domain::AppSettings;
+use harness_domain::{AppSettings, CloudProviderConfig};
 use harness_packs::{GuardrailPack, PackSource, PackTrustLevel, ValidatedPack};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::fs;
@@ -83,6 +83,44 @@ impl SettingsStore {
             )
             .context("failed to save app settings")?;
 
+        Ok(())
+    }
+
+    pub fn load_cloud_provider_config(&self) -> Result<Option<CloudProviderConfig>> {
+        let connection = self.connection()?;
+        let json: Option<String> = connection
+            .query_row(
+                "SELECT config_json FROM cloud_provider_config WHERE key = ?1",
+                params![SETTINGS_KEY],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("failed to read cloud provider config")?;
+
+        json.map(|json| {
+            serde_json::from_str(&json).context("stored cloud provider config is invalid JSON")
+        })
+        .transpose()
+    }
+
+    pub fn save_cloud_provider_config(&self, config: &CloudProviderConfig) -> Result<()> {
+        config
+            .validate()
+            .context("cloud provider config failed validation")?;
+        let json = serde_json::to_string_pretty(config)
+            .context("failed to encode cloud provider config")?;
+        let connection = self.connection()?;
+        connection
+            .execute(
+                "INSERT INTO cloud_provider_config (key, provider_id, config_json, updated_at)
+                 VALUES (?1, ?2, ?3, datetime('now'))
+                 ON CONFLICT(key) DO UPDATE SET
+                   provider_id = excluded.provider_id,
+                   config_json = excluded.config_json,
+                   updated_at = datetime('now')",
+                params![SETTINGS_KEY, config.provider_id, json],
+            )
+            .context("failed to save cloud provider config")?;
         Ok(())
     }
 
@@ -210,6 +248,12 @@ impl SettingsStore {
                    installed_at TEXT NOT NULL,
                    schema_validated_at TEXT NOT NULL,
                    PRIMARY KEY (id, version)
+                 );
+                 CREATE TABLE IF NOT EXISTS cloud_provider_config (
+                   key TEXT PRIMARY KEY,
+                   provider_id TEXT NOT NULL,
+                   config_json TEXT NOT NULL,
+                   updated_at TEXT NOT NULL
                  );",
             )
             .context("failed to migrate local settings store")?;
@@ -234,7 +278,9 @@ pub fn local_store_ready() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use harness_domain::ProviderKind;
     use harness_packs::{import_pack_yaml, PackSource, PackTrustLevel};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     const MINIMAL_PACK: &str = r#"
@@ -301,11 +347,46 @@ spec:
         let _ = fs::remove_file(path);
     }
 
+    #[test]
+    fn stores_cloud_provider_config_without_api_key_material() {
+        let path = unique_temp_db_path();
+        let store = SettingsStore::open(&path).expect("store opens");
+        let config = CloudProviderConfig {
+            provider_id: "openai_compatible_default".to_owned(),
+            display_name: "OpenAI-compatible".to_owned(),
+            kind: ProviderKind::OpenAiCompatible,
+            base_url: "https://api.openai.com/v1".to_owned(),
+            model: "gpt-4o-mini".to_owned(),
+            enabled: true,
+        };
+
+        store
+            .save_cloud_provider_config(&config)
+            .expect("provider config saves");
+        let loaded = store
+            .load_cloud_provider_config()
+            .expect("provider config loads")
+            .expect("provider config exists");
+
+        assert_eq!(loaded, config);
+        let db_bytes = fs::read(&path).expect("database can be read for test assertion");
+        let db_text = String::from_utf8_lossy(&db_bytes);
+        assert!(!db_text.contains("sk-test"));
+        assert!(!db_text.to_lowercase().contains("api_key"));
+
+        let _ = fs::remove_file(path);
+    }
+
     fn unique_temp_db_path() -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock is after unix epoch")
             .as_nanos();
-        std::env::temp_dir().join(format!("community-ai-harness-test-{nanos}.sqlite3"))
+        let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "community-ai-harness-test-{}-{nanos}-{counter}.sqlite3",
+            std::process::id()
+        ))
     }
 }
