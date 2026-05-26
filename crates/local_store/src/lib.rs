@@ -1,11 +1,12 @@
 //! Local-only persistence boundary.
 //!
 //! The store keeps settings and mediation metadata on-device. It deliberately
-//! persists settings as JSON at the edge so the domain model can evolve without
-//! leaking SQLite details into the core vocabulary.
+//! persists settings and pack metadata as JSON at the edge so the domain model
+//! can evolve without leaking SQLite details into core vocabulary.
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use harness_domain::AppSettings;
+use harness_packs::{GuardrailPack, PackSource, PackTrustLevel, ValidatedPack};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,15 @@ const SETTINGS_KEY: &str = "default";
 #[derive(Clone, Debug)]
 pub struct SettingsStore {
     db_path: PathBuf,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InstalledGuardrailPack {
+    pub pack: GuardrailPack,
+    pub trust_level: PackTrustLevel,
+    pub source: PackSource,
+    pub source_sha256: String,
+    pub active: bool,
 }
 
 impl SettingsStore {
@@ -76,6 +86,108 @@ impl SettingsStore {
         Ok(())
     }
 
+    pub fn install_guardrail_pack(&self, raw_yaml: &str, validated: &ValidatedPack) -> Result<()> {
+        let pack_json =
+            serde_json::to_string_pretty(&validated.pack).context("failed to encode pack JSON")?;
+        let trust_level_json = serde_json::to_string(&validated.trust_level)
+            .context("failed to encode pack trust level")?;
+        let source_json =
+            serde_json::to_string(&validated.source).context("failed to encode pack source")?;
+        let connection = self.connection()?;
+
+        connection
+            .execute(
+                "INSERT INTO guardrail_packs (
+                   id, version, trust_level_json, source_json, source_sha256,
+                   raw_yaml, pack_json, active, installed_at, schema_validated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, datetime('now'), datetime('now'))
+                 ON CONFLICT(id, version) DO UPDATE SET
+                   trust_level_json = excluded.trust_level_json,
+                   source_json = excluded.source_json,
+                   source_sha256 = excluded.source_sha256,
+                   raw_yaml = excluded.raw_yaml,
+                   pack_json = excluded.pack_json,
+                   active = 0,
+                   schema_validated_at = datetime('now')",
+                params![
+                    validated.pack.metadata.id,
+                    validated.pack.metadata.version,
+                    trust_level_json,
+                    source_json,
+                    validated.source_sha256,
+                    raw_yaml,
+                    pack_json,
+                ],
+            )
+            .context("failed to install guardrail pack")?;
+
+        Ok(())
+    }
+
+    pub fn list_guardrail_packs(&self) -> Result<Vec<InstalledGuardrailPack>> {
+        let connection = self.connection()?;
+        let mut statement = connection
+            .prepare(
+                "SELECT pack_json, trust_level_json, source_json, source_sha256, active
+                 FROM guardrail_packs
+                 ORDER BY active DESC, id ASC, version ASC",
+            )
+            .context("failed to prepare guardrail pack list query")?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })
+            .context("failed to list guardrail packs")?;
+
+        let mut installed = Vec::new();
+        for row in rows {
+            let (pack_json, trust_level_json, source_json, source_sha256, active) =
+                row.context("failed to read guardrail pack row")?;
+            installed.push(InstalledGuardrailPack {
+                pack: serde_json::from_str(&pack_json)
+                    .context("stored guardrail pack JSON is invalid")?,
+                trust_level: serde_json::from_str(&trust_level_json)
+                    .context("stored guardrail pack trust level is invalid")?,
+                source: serde_json::from_str(&source_json)
+                    .context("stored guardrail pack source is invalid")?,
+                source_sha256,
+                active: active != 0,
+            });
+        }
+
+        Ok(installed)
+    }
+
+    pub fn active_guardrail_packs(&self) -> Result<Vec<InstalledGuardrailPack>> {
+        Ok(self
+            .list_guardrail_packs()?
+            .into_iter()
+            .filter(|pack| pack.active)
+            .collect())
+    }
+
+    pub fn set_guardrail_pack_active(&self, id: &str, version: &str, active: bool) -> Result<()> {
+        let connection = self.connection()?;
+        let updated = connection
+            .execute(
+                "UPDATE guardrail_packs SET active = ?3 WHERE id = ?1 AND version = ?2",
+                params![id, version, i64::from(active)],
+            )
+            .context("failed to update guardrail pack activation")?;
+
+        if updated == 0 {
+            bail!("guardrail pack {id}@{version} is not installed");
+        }
+
+        Ok(())
+    }
+
     fn migrate(&self) -> Result<()> {
         let connection = self.connection()?;
         connection
@@ -85,6 +197,19 @@ impl SettingsStore {
                    key TEXT PRIMARY KEY,
                    value_json TEXT NOT NULL,
                    updated_at TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS guardrail_packs (
+                   id TEXT NOT NULL,
+                   version TEXT NOT NULL,
+                   trust_level_json TEXT NOT NULL,
+                   source_json TEXT NOT NULL,
+                   source_sha256 TEXT NOT NULL,
+                   raw_yaml TEXT NOT NULL,
+                   pack_json TEXT NOT NULL,
+                   active INTEGER NOT NULL DEFAULT 0,
+                   installed_at TEXT NOT NULL,
+                   schema_validated_at TEXT NOT NULL,
+                   PRIMARY KEY (id, version)
                  );",
             )
             .context("failed to migrate local settings store")?;
@@ -109,7 +234,26 @@ pub fn local_store_ready() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use harness_packs::{import_pack_yaml, PackSource, PackTrustLevel};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    const MINIMAL_PACK: &str = r#"
+apiVersion: safeharness.dev/v1alpha1
+kind: GuardrailPack
+metadata:
+  id: local_pack
+  name: Local Pack
+  version: "0.1.0"
+  language: es
+  license: CC0
+spec:
+  priority: 10
+  inputRules:
+    - id: block_email
+      when:
+        detectorsAny: [email]
+      action: block
+"#;
 
     #[test]
     fn stores_and_loads_settings() {
@@ -125,6 +269,34 @@ mod tests {
 
         assert_eq!(loaded.theme, "dark");
         assert_eq!(loaded.profile.display_name, "Local tester");
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn installs_imported_packs_inactive_then_activates() {
+        let path = unique_temp_db_path();
+        let store = SettingsStore::open(&path).expect("store opens");
+        let imported = import_pack_yaml(
+            MINIMAL_PACK,
+            PackTrustLevel::Community,
+            PackSource::PastedYaml,
+        )
+        .expect("pack imports");
+
+        store
+            .install_guardrail_pack(MINIMAL_PACK, &imported)
+            .expect("pack installs");
+        let installed = store.list_guardrail_packs().expect("packs list");
+        assert_eq!(installed.len(), 1);
+        assert!(!installed[0].active);
+
+        store
+            .set_guardrail_pack_active("local_pack", "0.1.0", true)
+            .expect("pack activates");
+        let active = store.active_guardrail_packs().expect("active packs list");
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].pack.metadata.id, "local_pack");
 
         let _ = fs::remove_file(path);
     }

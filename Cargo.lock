@@ -1346,6 +1346,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "harness_domain",
+ "harness_packs",
  "rusqlite",
  "serde_json",
 ]

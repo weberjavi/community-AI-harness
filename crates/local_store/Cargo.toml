@@ -7,6 +7,7 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 harness_domain = { path = "../domain" }
+harness_packs = { path = "../packs" }
 rusqlite.workspace = true
 serde_json.workspace = true
 
