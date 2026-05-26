@@ -182,6 +182,8 @@ pub trait OutputReviewer {
 
 ## 6. Implementation phases
 
+Sequencing note: after Phase 3, implementation intentionally prioritizes Cloud BYOK before the llama.cpp runtime so the UI and mediation workflow can be tested quickly against frontier models. This does not change the product architecture: cloud providers stay optional, BYOK-only, explicit in the UI, and behind the same local mediation boundary.
+
 ### Phase 0 — Domain/design foundation
 
 Duration: 3–5 days.
@@ -282,7 +284,71 @@ Exit criteria:
 - detector findings drive block/warn/redact decisions
 - scanner works fully offline
 
-### Phase 4 — llama.cpp local model runtime
+### Phase 4 — Cloud BYOK model runtime
+
+Duration: 1–2 weeks.
+
+Build:
+
+- stable `ModelProvider` and token-streaming interface
+- OpenAI-compatible adapter first
+- API key stored in OS keychain / Tauri Stronghold, never plaintext SQLite
+- provider/base URL/model settings
+- cloud mode indicator and privacy warning
+- fake provider for model-independent tests
+- local safety checks before any cloud call
+
+UI must make mode explicit:
+
+```text
+LOCAL MODE: no prompt leaves this computer.
+CLOUD MODE: prompt may be sent to selected provider after local checks.
+```
+
+Exit criteria:
+
+- user can configure a BYOK OpenAI-compatible provider
+- credential material is stored outside SQLite
+- provider selection is visible in settings
+- test/fake provider proves no `RawUserInput` crosses the model-runtime boundary
+
+### Phase 5 — UI-testable mediation workflow MVP using cloud provider
+
+Duration: 1–2 weeks.
+
+Build full path:
+
+```text
+raw input
+  -> detector findings
+  -> policy decision
+  -> block/warn/redact/allow
+  -> prompt envelope
+  -> selected model provider stream
+  -> basic output review
+  -> final answer
+  -> local metadata event
+```
+
+Output decisions:
+
+```text
+allow
+rewrite
+block
+safe_completion
+```
+
+Exit criteria:
+
+- user can enter a prompt in the UI and receive a streamed answer from a configured BYOK cloud model
+- private data leakage is blocked or redacted locally before any cloud request
+- cooperative values lens influences answers transparently through the prompt envelope
+- final answer view shows which packs shaped the response
+- cloud mode is visibly disclosed before and during use
+- no project-owned backend or API cost is introduced
+
+### Phase 6 — llama.cpp local model runtime
 
 Duration: 2–3 weeks.
 
@@ -300,74 +366,17 @@ Build:
 First-run options:
 
 ```text
+[Add cloud API key]
 [Download starter local model]
 [Import a GGUF model]
 [Use Ollama / LM Studio later]
-[Add cloud API key later]
 ```
 
 Exit criteria:
 
 - user can download a starter GGUF model
 - checksum is verified
-- model can generate a streamed response locally
-
-### Phase 5 — Mediation workflow MVP
-
-Duration: 1–2 weeks.
-
-Build full path:
-
-```text
-raw input
-  -> detector findings
-  -> policy decision
-  -> block/warn/redact/allow
-  -> prompt envelope
-  -> model provider stream
-  -> output review
-  -> final answer
-  -> local metadata event
-```
-
-Output decisions:
-
-```text
-allow
-rewrite
-block
-safe_completion
-```
-
-Exit criteria:
-
-- private data leakage can be blocked locally
-- cooperative values lens influences answers transparently
-- final answer view can show which packs shaped the response
-
-### Phase 6 — Cloud BYOK providers
-
-Duration: 1–2 weeks.
-
-Build:
-
-- OpenAI-compatible adapter first
-- API key stored in OS keychain / Tauri Stronghold
-- cloud mode indicator
-- local safety checks before cloud call
-- provider selection in settings
-
-UI must make mode explicit:
-
-```text
-LOCAL MODE: no prompt leaves this computer.
-CLOUD MODE: prompt may be sent to selected provider after local checks.
-```
-
-Exit criteria:
-
-- cloud model works without project-owned API costs
-- sensitive data is blocked/redacted before leaving the device
+- model can generate a streamed response locally through the same `ModelProvider` interface
 
 ### Phase 7 — Output critic and rewrite
 
@@ -466,24 +475,25 @@ Exit criteria:
 
 ## 7. Version scope
 
-### v0.1
+### v0.1 UI-testable alpha
 
 - desktop app
 - local Datastar UI
 - local privacy scanner
 - Safety Floor
 - cooperative/community lens
-- llama.cpp sidecar
-- default GGUF model downloader
-- local chat mediation
+- community pack import
+- cloud BYOK OpenAI-compatible provider
+- cloud chat mediation after local checks
 - metadata-only event log
 
-### v0.2
+### v0.2 local-model beta
 
-- cloud BYOK
-- community pack import
+- llama.cpp sidecar
+- default GGUF model downloader
+- local `.gguf` import
+- local chat mediation through the same provider interface
 - output critic/rewrite
-- pack trust levels
 - better model manager
 
 ### v0.3
@@ -518,13 +528,15 @@ Exit criteria:
 
 ## 9. Done definition for MVP
 
-The MVP is done when a user can:
+The UI-testable alpha is done when a user can:
 
-1. install the app
-2. download or import a local model
+1. install or run the desktop app
+2. configure a BYOK cloud provider without storing the key in SQLite
 3. select active guardrail packs
-4. send a prompt
-5. see private data blocked/warned before model use
+4. send a prompt from the UI
+5. see private data blocked/warned/redacted before cloud model use
 6. receive an answer shaped by active values lens
 7. inspect why an intervention happened
-8. use the app without any project-hosted infrastructure
+8. use the app without any project-hosted infrastructure or project-owned API cost
+
+The full local-first MVP additionally requires local llama.cpp/GGUF model support so users can complete the same workflow without any external model provider.

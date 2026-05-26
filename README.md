@@ -90,7 +90,9 @@ Docs:              GitHub Pages
 
 ## MVP definition
 
-The first credible version should support:
+The implementation now targets a cloud-first UI-testable alpha before the full local-model MVP.
+
+The first UI-testable alpha should support:
 
 1. Tauri desktop app with Datastar UI.
 2. Local Axum server bound to `127.0.0.1`.
@@ -98,9 +100,8 @@ The first credible version should support:
 4. Built-in Safety Floor pack.
 5. Cooperative/community Values Lens pack.
 6. Community Guardrail Pack import and schema validation.
-7. llama.cpp sidecar with default GGUF model downloader.
-8. Optional import of local `.gguf` model.
-9. Chat flow through the mediation engine.
-10. Metadata-only local event log.
+7. BYOK OpenAI-compatible cloud provider with keys outside SQLite.
+8. Chat flow through the mediation engine after local checks.
+9. Metadata-only local event log.
 
-Cloud BYOK can come in v0.2 if local-model work dominates the first release.
+The full local-first MVP additionally requires llama.cpp/GGUF support so the same workflow can run without any external model provider.
