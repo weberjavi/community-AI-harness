@@ -9,6 +9,7 @@ anyhow.workspace = true
 axum.workspace = true
 harness_domain = { path = "../domain" }
 harness_local_store = { path = "../local_store" }
+harness_packs = { path = "../packs" }
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true

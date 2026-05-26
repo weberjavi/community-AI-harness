@@ -11,10 +11,14 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use harness_domain::{AgeBand, AppSettings, HistoryMode};
-use harness_local_store::SettingsStore;
+use harness_local_store::{InstalledGuardrailPack, SettingsStore};
+use harness_packs::{
+    compose_policy_stack, import_pack_yaml, load_official_packs, GuardrailPack, PackSource,
+    PackTrustLevel,
+};
 use rand::rngs::OsRng;
 use rand::RngCore;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -175,7 +179,17 @@ fn router(state: Arc<ServerState>) -> Router {
     Router::new()
         .route("/", get(chat_page))
         .route("/settings", get(settings_page))
+        .route("/packs", get(packs_page))
         .route("/api/settings", get(read_settings).post(write_settings))
+        .route("/api/packs", get(read_packs))
+        .route(
+            "/api/packs/import",
+            get(method_not_allowed).post(import_pack),
+        )
+        .route(
+            "/api/packs/activation",
+            get(method_not_allowed).post(set_pack_activation),
+        )
         .route("/static/datastar.js", get(datastar_script))
         .with_state(state)
 }
@@ -196,6 +210,15 @@ async fn settings_page(
     state.security.require_read(&headers)?;
     let settings = state.store.load_settings()?;
     Ok(Html(render_settings_page(&settings, &state.security)))
+}
+
+async fn packs_page(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+) -> Result<Html<String>, UiError> {
+    state.security.require_read(&headers)?;
+    let response = build_pack_list_response(&state.store)?;
+    Ok(Html(render_packs_page(&response, &state.security)))
 }
 
 async fn datastar_script(
@@ -236,6 +259,51 @@ async fn write_settings(
     Ok(Json(settings))
 }
 
+async fn read_packs(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+) -> Result<Json<PackListResponse>, UiError> {
+    state.security.require_read(&headers)?;
+    Ok(Json(build_pack_list_response(&state.store)?))
+}
+
+async fn import_pack(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(request): Json<ImportPackRequest>,
+) -> Result<Json<PackListResponse>, UiError> {
+    state.security.require_mutation(&headers)?;
+
+    let validated = import_pack_yaml(
+        &request.yaml,
+        PackTrustLevel::Community,
+        PackSource::PastedYaml,
+    )
+    .map_err(|error| UiError::bad_request(error.to_string()))?;
+    state
+        .store
+        .install_guardrail_pack(&request.yaml, &validated)?;
+
+    Ok(Json(build_pack_list_response(&state.store)?))
+}
+
+async fn set_pack_activation(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(request): Json<PackActivationRequest>,
+) -> Result<Json<PackListResponse>, UiError> {
+    state.security.require_mutation(&headers)?;
+    state
+        .store
+        .set_guardrail_pack_active(&request.id, &request.version, request.active)?;
+
+    Ok(Json(build_pack_list_response(&state.store)?))
+}
+
+async fn method_not_allowed() -> StatusCode {
+    StatusCode::METHOD_NOT_ALLOWED
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SettingsPatch {
@@ -247,6 +315,43 @@ struct SettingsPatch {
     history_mode: HistoryMode,
 }
 
+#[derive(Debug, Deserialize)]
+struct ImportPackRequest {
+    yaml: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PackActivationRequest {
+    id: String,
+    version: String,
+    active: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PackListResponse {
+    official: Vec<PackSummary>,
+    imported: Vec<PackSummary>,
+    policy_hash: String,
+    input_rule_count: usize,
+    output_rule_count: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PackSummary {
+    id: String,
+    version: String,
+    name: String,
+    language: String,
+    trust_level: PackTrustLevel,
+    active: bool,
+    safety_floor: bool,
+    priority: u16,
+    source_sha256: Option<String>,
+}
+
 #[derive(Debug)]
 struct UiError {
     status: StatusCode,
@@ -254,6 +359,13 @@ struct UiError {
 }
 
 impl UiError {
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: message.into(),
+        }
+    }
+
     fn forbidden(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::FORBIDDEN,
@@ -317,6 +429,80 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     diff == 0
 }
 
+fn build_pack_list_response(store: &SettingsStore) -> Result<PackListResponse> {
+    let settings = store.load_settings()?;
+    let official = load_official_packs().context("failed to load official guardrail packs")?;
+    let imported = store.list_guardrail_packs()?;
+
+    let cooperative_active = settings
+        .profile
+        .active_pack_ids
+        .iter()
+        .any(|pack_id| pack_id == "cooperative_community_lens_es");
+    let selected_official = if cooperative_active {
+        vec![(
+            official.cooperative_community_lens_es.clone(),
+            PackTrustLevel::Official,
+        )]
+    } else {
+        Vec::new()
+    };
+    let selected_imported = imported
+        .iter()
+        .filter(|pack| pack.active)
+        .map(|pack| (pack.pack.clone(), pack.trust_level));
+    let stack = compose_policy_stack(
+        official.safety_floor_es.clone(),
+        selected_official
+            .into_iter()
+            .chain(selected_imported)
+            .collect(),
+    );
+
+    Ok(PackListResponse {
+        official: vec![
+            summarize_official_pack(&official.safety_floor_es, true, true),
+            summarize_official_pack(
+                &official.cooperative_community_lens_es,
+                cooperative_active,
+                false,
+            ),
+        ],
+        imported: imported.iter().map(summarize_installed_pack).collect(),
+        policy_hash: stack.policy_hash,
+        input_rule_count: stack.input_rules.len(),
+        output_rule_count: stack.output_rules.len(),
+    })
+}
+
+fn summarize_official_pack(pack: &GuardrailPack, active: bool, safety_floor: bool) -> PackSummary {
+    PackSummary {
+        id: pack.metadata.id.clone(),
+        version: pack.metadata.version.clone(),
+        name: pack.metadata.name.clone(),
+        language: pack.metadata.language.clone(),
+        trust_level: PackTrustLevel::Official,
+        active,
+        safety_floor,
+        priority: pack.spec.priority,
+        source_sha256: None,
+    }
+}
+
+fn summarize_installed_pack(pack: &InstalledGuardrailPack) -> PackSummary {
+    PackSummary {
+        id: pack.pack.metadata.id.clone(),
+        version: pack.pack.metadata.version.clone(),
+        name: pack.pack.metadata.name.clone(),
+        language: pack.pack.metadata.language.clone(),
+        trust_level: pack.trust_level,
+        active: pack.active,
+        safety_floor: false,
+        priority: pack.pack.spec.priority,
+        source_sha256: Some(pack.source_sha256.clone()),
+    }
+}
+
 fn render_chat_page(settings: &AppSettings, security: &RequestSecurity) -> String {
     let active_packs = settings.profile.active_pack_ids.join(", ");
     format!(
@@ -334,7 +520,7 @@ fn render_chat_page(settings: &AppSettings, security: &RequestSecurity) -> Strin
   <main class="shell">
     <nav class="topnav">
       <strong>Community AI Harness</strong>
-      <a href="/settings">Settings</a>
+      <span><a href="/packs">Packs</a> · <a href="/settings">Settings</a></span>
     </nav>
 
     <section class="notice">
@@ -364,6 +550,194 @@ fn render_chat_page(settings: &AppSettings, security: &RequestSecurity) -> Strin
     )
 }
 
+fn render_packs_page(response: &PackListResponse, security: &RequestSecurity) -> String {
+    let official_rows = response
+        .official
+        .iter()
+        .map(render_pack_row)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let imported_rows = if response.imported.is_empty() {
+        "<p>No community packs imported yet.</p>".to_owned()
+    } else {
+        response
+            .imported
+            .iter()
+            .map(render_imported_pack_card)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="harness-session" content="{session_token}">
+  <title>Guardrail Packs — Community AI Harness</title>
+  <script type="module" src="/static/datastar.js"></script>
+  <style>{css}</style>
+</head>
+<body>
+  <main class="shell">
+    <nav class="topnav">
+      <a href="/">← Chat</a>
+      <span><strong>Packs</strong> · <a href="/settings">Settings</a></span>
+    </nav>
+
+    <section class="notice">
+      Safety Floor rules are always active and outrank community packs. Imported YAML packs install inactive until you activate them.
+    </section>
+
+    <section class="panel">
+      <p class="eyebrow">Active Policy Stack</p>
+      <h1>Deterministic pack composition</h1>
+      <p><strong>Hash:</strong> <code>{policy_hash}</code></p>
+      <p><strong>Rules:</strong> {input_rules} input / {output_rules} output</p>
+    </section>
+
+    <section class="panel">
+      <h2>Official packs</h2>
+      <div class="pack-list">{official_rows}</div>
+    </section>
+
+    <section class="panel">
+      <h2>Import community YAML pack</h2>
+      <form id="pack-import-form">
+        <label for="pack-yaml">YAML</label>
+        <textarea id="pack-yaml" name="yaml" rows="12" placeholder="apiVersion: safeharness.dev/v1alpha1…"></textarea>
+        <button type="submit">Validate and install inactive</button>
+        <output id="pack-import-result" role="status"></output>
+      </form>
+    </section>
+
+    <section class="panel">
+      <h2>Imported packs</h2>
+      <div class="pack-list">{imported_rows}</div>
+    </section>
+  </main>
+
+  <script type="module">
+    const token = document.querySelector('meta[name="harness-session"]').content;
+    const importForm = document.getElementById('pack-import-form');
+    const importResult = document.getElementById('pack-import-result');
+
+    importForm.addEventListener('submit', async (event) => {{
+      event.preventDefault();
+      importResult.textContent = 'Validating…';
+      const response = await fetch('/api/packs/import', {{
+        method: 'POST',
+        headers: {{
+          'content-type': 'application/json',
+          'x-harness-session': token,
+        }},
+        body: JSON.stringify({{ yaml: importForm.yaml.value }}),
+      }});
+
+      if (!response.ok) {{
+        importResult.textContent = await response.text();
+        return;
+      }}
+
+      importResult.textContent = 'Pack installed inactive. Reloading…';
+      location.reload();
+    }});
+
+    for (const button of document.querySelectorAll('[data-pack-activation]')) {{
+      button.addEventListener('click', async () => {{
+        button.disabled = true;
+        const response = await fetch('/api/packs/activation', {{
+          method: 'POST',
+          headers: {{
+            'content-type': 'application/json',
+            'x-harness-session': token,
+          }},
+          body: JSON.stringify({{
+            id: button.dataset.packId,
+            version: button.dataset.packVersion,
+            active: button.dataset.packActivation === 'activate',
+          }}),
+        }});
+
+        if (!response.ok) {{
+          alert(await response.text());
+          button.disabled = false;
+          return;
+        }}
+
+        location.reload();
+      }});
+    }}
+  </script>
+</body>
+</html>"#,
+        session_token = escape_html(&security.session_token),
+        css = base_css(),
+        policy_hash = escape_html(&response.policy_hash),
+        input_rules = response.input_rule_count,
+        output_rules = response.output_rule_count,
+        official_rows = official_rows,
+        imported_rows = imported_rows,
+    )
+}
+
+fn render_pack_row(pack: &PackSummary) -> String {
+    let active_label = if pack.active { "active" } else { "inactive" };
+    let floor_label = if pack.safety_floor {
+        " · Safety Floor"
+    } else {
+        ""
+    };
+    format!(
+        r#"<article class="pack-card">
+  <h3>{name}</h3>
+  <p><code>{id}@{version}</code> · {language} · {trust:?}{floor_label}</p>
+  <p><strong>Status:</strong> {active_label} · priority {priority}</p>
+</article>"#,
+        name = escape_html(&pack.name),
+        id = escape_html(&pack.id),
+        version = escape_html(&pack.version),
+        language = escape_html(&pack.language),
+        trust = pack.trust_level,
+        floor_label = floor_label,
+        active_label = active_label,
+        priority = pack.priority,
+    )
+}
+
+fn render_imported_pack_card(pack: &PackSummary) -> String {
+    let action = if pack.active {
+        "deactivate"
+    } else {
+        "activate"
+    };
+    let button_label = if pack.active {
+        "Deactivate"
+    } else {
+        "Activate"
+    };
+    format!(
+        r#"<article class="pack-card">
+  <h3>{name}</h3>
+  <p><code>{id}@{version}</code> · {language} · {trust:?}</p>
+  <p><strong>Status:</strong> {status} · priority {priority}</p>
+  <p><strong>SHA-256:</strong> <code>{sha}</code></p>
+  <button type="button" data-pack-activation="{action}" data-pack-id="{id}" data-pack-version="{version}">{button_label}</button>
+</article>"#,
+        name = escape_html(&pack.name),
+        id = escape_html(&pack.id),
+        version = escape_html(&pack.version),
+        language = escape_html(&pack.language),
+        trust = pack.trust_level,
+        status = if pack.active { "active" } else { "inactive" },
+        priority = pack.priority,
+        sha = escape_html(pack.source_sha256.as_deref().unwrap_or("unknown")),
+        action = action,
+        button_label = button_label,
+    )
+}
+
 fn render_settings_page(settings: &AppSettings, security: &RequestSecurity) -> String {
     format!(
         r#"<!doctype html>
@@ -380,7 +754,7 @@ fn render_settings_page(settings: &AppSettings, security: &RequestSecurity) -> S
   <main class="shell">
     <nav class="topnav">
       <a href="/">← Chat</a>
-      <strong>Settings</strong>
+      <span><a href="/packs">Packs</a> · <strong>Settings</strong></span>
     </nav>
 
     <section class="notice">
@@ -540,6 +914,9 @@ body { margin: 0; background: #f7f4ef; color: #222; }
 a { color: #335c81; }
 .notice { border: 1px solid #c8ddca; background: #edf8ef; border-radius: 14px; padding: 14px 16px; margin-bottom: 16px; }
 .panel { background: #fffaf2; border: 1px solid #e0d6c8; border-radius: 18px; padding: 20px; margin-bottom: 16px; box-shadow: 0 12px 30px rgba(31, 21, 10, 0.05); }
+.pack-list { display: grid; gap: 12px; }
+.pack-card { border: 1px solid #e0d6c8; border-radius: 14px; padding: 14px; background: rgba(255,255,255,0.45); }
+.pack-card h3 { margin-top: 0; }
 .eyebrow { text-transform: uppercase; letter-spacing: 0.08em; font-size: 0.76rem; color: #6f6257; }
 form { display: grid; gap: 12px; }
 label { font-weight: 650; }
@@ -587,6 +964,24 @@ mod tests {
     use std::net::TcpStream;
     use std::path::PathBuf;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    const MINIMAL_PACK: &str = r#"
+apiVersion: safeharness.dev/v1alpha1
+kind: GuardrailPack
+metadata:
+  id: local_pack
+  name: Local Pack
+  version: "0.1.0"
+  language: es
+  license: CC0
+spec:
+  priority: 10
+  inputRules:
+    - id: block_email
+      when:
+        detectorsAny: [email]
+      action: block
+"#;
 
     #[test]
     fn generated_session_tokens_are_hex_and_long_enough() {
@@ -672,6 +1067,57 @@ mod tests {
             "unexpected response: {accepted}"
         );
         assert!(accepted.contains("Phase tester"));
+
+        drop(server);
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pack_import_api_installs_inactive_then_activates() {
+        let db_path = unique_temp_db_path();
+        let server = spawn(UiServerConfig {
+            settings_db_path: db_path.clone(),
+        })
+        .await
+        .expect("server starts");
+        let import_body = serde_json::json!({ "yaml": MINIMAL_PACK }).to_string();
+
+        let imported = raw_http_request(
+            server.local_addr(),
+            &format!(
+                "POST /api/packs/import HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\n{session_header}: {token}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{import_body}",
+                port = server.local_addr().port(),
+                origin = server.base_url(),
+                session_header = SESSION_HEADER,
+                token = server.session_token(),
+                length = import_body.len(),
+            ),
+        );
+        assert!(
+            imported.starts_with("HTTP/1.1 200 OK"),
+            "unexpected response: {imported}"
+        );
+        assert!(imported.contains("local_pack"));
+        assert!(imported.contains(r#""active":false"#));
+
+        let activation_body = r#"{"id":"local_pack","version":"0.1.0","active":true}"#;
+        let activated = raw_http_request(
+            server.local_addr(),
+            &format!(
+                "POST /api/packs/activation HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\n{session_header}: {token}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{activation_body}",
+                port = server.local_addr().port(),
+                origin = server.base_url(),
+                session_header = SESSION_HEADER,
+                token = server.session_token(),
+                length = activation_body.len(),
+            ),
+        );
+        assert!(
+            activated.starts_with("HTTP/1.1 200 OK"),
+            "unexpected response: {activated}"
+        );
+        assert!(activated.contains(r#""active":true"#));
+        assert!(activated.contains("policyHash"));
 
         drop(server);
         let _ = fs::remove_file(db_path);

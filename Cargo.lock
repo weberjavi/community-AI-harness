@@ -1370,6 +1370,7 @@ dependencies = [
  "axum",
  "harness_domain",
  "harness_local_store",
+ "harness_packs",
  "rand",
  "serde",
  "serde_json",
