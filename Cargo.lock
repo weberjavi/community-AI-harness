@@ -1380,6 +1380,7 @@ dependencies = [
  "anyhow",
  "axum",
  "harness_domain",
+ "harness_guardrails",
  "harness_local_store",
  "harness_packs",
  "rand",

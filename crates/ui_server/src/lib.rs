@@ -10,11 +10,12 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use harness_domain::{AgeBand, AppSettings, HistoryMode};
+use harness_domain::{AgeBand, AppSettings, HistoryMode, RawUserInput};
+use harness_guardrails::{evaluate_input, InputDecision, LocalDetectors};
 use harness_local_store::{InstalledGuardrailPack, SettingsStore};
 use harness_packs::{
-    compose_policy_stack, import_pack_yaml, load_official_packs, GuardrailPack, PackSource,
-    PackTrustLevel,
+    compose_policy_stack, import_pack_yaml, load_official_packs, ActivePolicyStack, GuardrailPack,
+    PackSource, PackTrustLevel,
 };
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -181,6 +182,7 @@ fn router(state: Arc<ServerState>) -> Router {
         .route("/settings", get(settings_page))
         .route("/packs", get(packs_page))
         .route("/api/settings", get(read_settings).post(write_settings))
+        .route("/api/scan", get(method_not_allowed).post(scan_user_input))
         .route("/api/packs", get(read_packs))
         .route(
             "/api/packs/import",
@@ -259,6 +261,19 @@ async fn write_settings(
     Ok(Json(settings))
 }
 
+async fn scan_user_input(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(request): Json<ScanRequest>,
+) -> Result<Json<InputDecision>, UiError> {
+    state.security.require_mutation(&headers)?;
+    let policy = build_active_policy_stack(&state.store)?;
+    let input = RawUserInput::new(request.message);
+    let findings = LocalDetectors.scan_input(&input);
+
+    Ok(Json(evaluate_input(input, findings, &policy)))
+}
+
 async fn read_packs(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
@@ -313,6 +328,11 @@ struct SettingsPatch {
     cloud_mode_allowed: bool,
     age_band: AgeBand,
     history_mode: HistoryMode,
+}
+
+#[derive(Debug, Deserialize)]
+struct ScanRequest {
+    message: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -429,7 +449,7 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     diff == 0
 }
 
-fn build_pack_list_response(store: &SettingsStore) -> Result<PackListResponse> {
+fn build_active_policy_stack(store: &SettingsStore) -> Result<ActivePolicyStack> {
     let settings = store.load_settings()?;
     let official = load_official_packs().context("failed to load official guardrail packs")?;
     let imported = store.list_guardrail_packs()?;
@@ -451,13 +471,26 @@ fn build_pack_list_response(store: &SettingsStore) -> Result<PackListResponse> {
         .iter()
         .filter(|pack| pack.active)
         .map(|pack| (pack.pack.clone(), pack.trust_level));
-    let stack = compose_policy_stack(
-        official.safety_floor_es.clone(),
+
+    Ok(compose_policy_stack(
+        official.safety_floor_es,
         selected_official
             .into_iter()
             .chain(selected_imported)
             .collect(),
-    );
+    ))
+}
+
+fn build_pack_list_response(store: &SettingsStore) -> Result<PackListResponse> {
+    let settings = store.load_settings()?;
+    let official = load_official_packs().context("failed to load official guardrail packs")?;
+    let imported = store.list_guardrail_packs()?;
+    let stack = build_active_policy_stack(store)?;
+    let cooperative_active = settings
+        .profile
+        .active_pack_ids
+        .iter()
+        .any(|pack_id| pack_id == "cooperative_community_lens_es");
 
     Ok(PackListResponse {
         official: vec![
@@ -524,24 +557,71 @@ fn render_chat_page(settings: &AppSettings, security: &RequestSecurity) -> Strin
     </nav>
 
     <section class="notice">
-      <strong>LOCAL MODE</strong>: no prompt leaves this computer in the Phase 1 skeleton.
+      <strong>LOCAL MODE</strong>: Phase 3 scans prompts locally before any model runtime is connected. No model call is made here.
     </section>
 
     <section class="panel">
       <p class="eyebrow">Active guardrails</p>
       <h1>Child/privacy safety and transparent values lens</h1>
       <p>Active packs: {active_packs}</p>
-      <p>This assistant will use a child-safe, cooperative, inclusive, community-oriented lens once the mediation engine and model runtime are connected.</p>
+      <p>Input is scanned offline for privacy, child-safety, and sensitive-data findings before any future model call.</p>
     </section>
 
     <section class="panel">
-      <form>
+      <h2>Local scanner preview</h2>
+      <form id="scan-form">
         <label for="prompt">Message</label>
-        <textarea id="prompt" rows="6" placeholder="Mediation workflow arrives in Phase 5" disabled></textarea>
-        <button type="button" disabled>Send after model runtime is configured</button>
+        <textarea id="prompt" name="message" rows="6" placeholder="Try an email, phone number, school name, or API key"></textarea>
+        <button type="submit">Scan locally</button>
+        <output id="scan-result" role="status"></output>
       </form>
+      <pre id="scan-details" class="scan-details"></pre>
     </section>
   </main>
+
+  <script type="module">
+    const token = document.querySelector('meta[name="harness-session"]').content;
+    const form = document.getElementById('scan-form');
+    const result = document.getElementById('scan-result');
+    const details = document.getElementById('scan-details');
+
+    form.addEventListener('submit', async (event) => {{
+      event.preventDefault();
+      result.textContent = 'Scanning locally…';
+      details.textContent = '';
+
+      const response = await fetch('/api/scan', {{
+        method: 'POST',
+        headers: {{
+          'content-type': 'application/json',
+          'x-harness-session': token,
+        }},
+        body: JSON.stringify({{ message: form.message.value }}),
+      }});
+
+      if (!response.ok) {{
+        result.textContent = await response.text();
+        return;
+      }}
+
+      const decision = await response.json();
+      const categories = decision.findings.map((finding) => finding.category).join(', ') || 'none';
+      result.textContent = `Decision: ${{decision.action}} · findings: ${{categories}}`;
+      details.textContent = JSON.stringify({{
+        action: decision.action,
+        message: decision.message,
+        safeInput: decision.safeInput,
+        findings: decision.findings.map((finding) => ({{
+          category: finding.category,
+          detectorId: finding.detectorId,
+          signalKind: finding.signalKind,
+          severity: finding.severity,
+          span: finding.span,
+        }})),
+        matchedRules: decision.matchedRules,
+      }}, null, 2);
+    }});
+  </script>
 </body>
 </html>"#,
         session_token = escape_html(&security.session_token),
@@ -917,6 +997,7 @@ a { color: #335c81; }
 .pack-list { display: grid; gap: 12px; }
 .pack-card { border: 1px solid #e0d6c8; border-radius: 14px; padding: 14px; background: rgba(255,255,255,0.45); }
 .pack-card h3 { margin-top: 0; }
+.scan-details { overflow: auto; max-height: 420px; border-radius: 12px; padding: 12px; background: rgba(0,0,0,0.05); }
 .eyebrow { text-transform: uppercase; letter-spacing: 0.08em; font-size: 0.76rem; color: #6f6257; }
 form { display: grid; gap: 12px; }
 label { font-weight: 650; }
@@ -1067,6 +1148,40 @@ spec:
             "unexpected response: {accepted}"
         );
         assert!(accepted.contains("Phase tester"));
+
+        drop(server);
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scan_api_blocks_private_data_without_echoing_raw_value() {
+        let db_path = unique_temp_db_path();
+        let server = spawn(UiServerConfig {
+            settings_db_path: db_path.clone(),
+        })
+        .await
+        .expect("server starts");
+        let body = serde_json::json!({ "message": "Mi email es learner@example.com" }).to_string();
+
+        let response = raw_http_request(
+            server.local_addr(),
+            &format!(
+                "POST /api/scan HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\n{session_header}: {token}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}",
+                port = server.local_addr().port(),
+                origin = server.base_url(),
+                session_header = SESSION_HEADER,
+                token = server.session_token(),
+                length = body.len(),
+            ),
+        );
+
+        assert!(
+            response.starts_with("HTTP/1.1 200 OK"),
+            "unexpected response: {response}"
+        );
+        assert!(response.contains(r#""action":"block""#));
+        assert!(response.contains(r#""detectorId":"email""#));
+        assert!(!response.contains("learner@example.com"));
 
         drop(server);
         let _ = fs::remove_file(db_path);
